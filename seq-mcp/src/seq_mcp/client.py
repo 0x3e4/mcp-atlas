@@ -109,7 +109,7 @@ def format_error(resp: httpx.Response) -> str:
         return ("403 Forbidden: the API key lacks the permission for this call; seq-mcp needs a key with Read.")\
             + (f" Seq: {detail}" if detail else "")
     if status == 400:
-        return f"Seq rejected the request (400): {detail or 'bad request'}. Fix the filter / query and try again."
+        return f"Seq rejected the request (400): {detail.rstrip(' .') or 'bad request'}. Fix the filter / query and try again."
     if status == 404:
         return f"404 Not Found: {detail or 'nothing at ' + resp.request.url.path}."
     if status == 503:

@@ -152,8 +152,14 @@ def events_of(data: Any) -> list[dict[str, Any]]:
 
 # ---- query results -----------------------------------------------------------------------------------------
 
+# Built-in columns Seq fills itself (not log text): their values stay unmarked.
+_SEQ_COLUMNS = frozenset({"@level", "@id", "@traceid", "@spanid", "@parentid", "@eventtype", "@spankind"})
+
+
 def _time_column(name: str) -> str | None:
     lowered = name.lower()
+    if lowered.strip() in _SEQ_COLUMNS:
+        return "seq"
     if "@elapsed" in lowered:
         return "duration"
     if any(k in lowered for k in ("@timestamp", "@start", "time(", "time_slice")) or lowered in ("time", "timestamp"):
@@ -169,7 +175,7 @@ def _cell(value: Any, kind: str | None, mark: Callable[[str], str]) -> Any:
     if kind == "duration" and isinstance(value, (int, float)):
         return {"ms": ticks_to_ms(value)}
     if isinstance(value, str):
-        return mark(value)
+        return value if kind == "seq" else mark(value)
     if isinstance(value, (dict, list)):
         return mark(json.dumps(value, ensure_ascii=False, default=str))
     return value

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-11-30
 
-First version, not yet tried against a live Seq.
+First version; tested against a local Seq 2026.1 (free edition), two instances in parallel.
 
 ### Added
 
@@ -15,6 +15,7 @@ First version, not yet tried against a live Seq.
   `search_events`, `get_event`, `query` (Seq SQL, rows capped at `SEQ_MAX_ROWS`, time columns converted
   from ticks), `list_signals`, `get_trace` (spans as a tree), `list_metrics`, `list_metric_dimensions`,
   `server_info` and the raw `api_get` below `/api/`. The tool set follows seqcli's MCP server.
+  `list_signals` lists the shared signals (Seq answers 400 to a request for all signals).
 - `SEQ_DEFAULT_RANGE` (default 1h), `SEQ_MAX_ROWS` (200), `SEQ_TIMEOUT` (30 s); times as ISO 8601 or a span
   back from now (`15m`, `2h`, `7d`).
 - Seq's own error text (with reasons and suggestion) reaches the model on a bad filter or query; 401 / 403
@@ -23,7 +24,8 @@ First version, not yet tried against a live Seq.
 ### Security
 
 - Log-sourced text (rendered message, message template, exception, property values, span names,
-  resource / scope attributes, query cells) is wrapped in `<untrusted>`; structured property values are
+  resource / scope attributes, query cells except Seq's built-in columns such as `@Level`) is wrapped in
+  `<untrusted>`; structured property values are
   marked as one JSON string; values of properties named like secrets are masked.
 - The API key goes only in a header and only to `SEQ_BASE_URL`; `api_get` stays below `/api/`.
 - The shared mcp-atlas guard: read-only annotations, audit, HTTP token, allowed hosts, `MCP_COMPACT_TOOLS`,

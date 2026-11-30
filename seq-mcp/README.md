@@ -116,12 +116,22 @@ an `apiKey` parameter. Credentials can come from files (Docker / Kubernetes secr
 `SEQ_API_KEY_FILE=/run/secrets/…` and leave `SEQ_API_KEY` unset; this works for every password, secret,
 token, API key and user variable (`<VAR>_FILE`). The variables are in [`.env.example`](.env.example).
 
+## Licensing: several users and the free edition
+
+Seq's free **Individual** license allows **one person** to use an installation. Tested on a local Seq 2026.1
+without a license: two seq-mcp instances, each with its own Read key (and also both with the same key), ran
+all tools in parallel while the admin was logged in to the web UI. Seq accepted every request and logged no
+license or session warning; API keys aren't limited the way web logins are. That's a technical result, not a
+license right: when several people use Seq data through a gateway, the installation needs a multi-user
+subscription (Team: up to 10 users). See [datalust.co/pricing](https://datalust.co/pricing).
+
 ## Notes & scope
 
-- **Version 0.1.0, untested against a live Seq.** Built from the Seq server API reference, Datalust's
-  `seq-api` client and seqcli's MCP tools, and tested against a mocked API. Check first on your Seq:
-  the shape of `GET /api/events` (list of events) and of the metrics endpoints, and the tick conversion
-  of time columns in `query`.
+- **Version 0.1.0.** Built from the Seq server API reference, Datalust's `seq-api` client and seqcli's MCP
+  tools; tested against a mocked API and a local Seq 2026.1 (all tools, two instances in parallel). Not
+  tried yet: metrics with real OpenTelemetry samples (the endpoints answer, the test Seq had none).
+- `list_signals` lists the **shared** signals: Seq only lists shared or one owner's signals, and an API key
+  has no owner.
 - Time columns in `query` are recognised by name (`@Timestamp`, `@Start`, `time(…)`, `@Elapsed`); an
   aliased time column (`select max(@Timestamp) as last`) comes back as raw ticks (100 ns since 0001-01-01).
 - `get_trace` loads at most `max(SEQ_MAX_ROWS, 1000)` events of a trace and says so when it's cut off.

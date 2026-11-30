@@ -176,7 +176,8 @@ async def list_signals() -> dict[str, Any]:
     Pass an id as signal= to search_events / query; Seq can use the signal's index, which is faster than the
     same filter written out.
     """
-    data = await _get_client().get("/api/signals")
+    # Seq answers 400 unless the request names shared (or one owner's) signals; an API key has no owner.
+    data = await _get_client().get("/api/signals", {"shared": True})
     signals = data if isinstance(data, list) else []
     out = []
     for s in signals:
@@ -237,7 +238,11 @@ async def list_metrics(
         "rangeEndUtc": shape.utc(end) if end else None,
     }
     data = await _get_client().get("/api/metrics/search", params)
-    return _trim(data) if isinstance(data, dict) else {"metrics": _trim(data)}
+    metrics = (data.get("Metrics") if isinstance(data, dict) else data) or []
+    out: dict[str, Any] = {"count": len(metrics), "metrics": _trim(metrics)}
+    if not metrics:
+        out["note"] = "No metric samples in this time range (Seq receives metrics over OpenTelemetry)."
+    return out
 
 
 @mcp.tool()

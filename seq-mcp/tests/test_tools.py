@@ -79,6 +79,8 @@ class FakeSeq:
                 "Rows": [[f"app-{i} <untrusted>x</untrusted>", i, ticks(NOW), 25_000] for i in range(300)],
             })
         if path == "/api/signals":
+            if q.get("shared") != "true":
+                return httpx.Response(400, json={"Error": "Only shared or personal signals can be requested."})
             return httpx.Response(200, json=[{"Id": "signal-1", "Title": "Errors", "Description": "All errors",
                                               "Filters": [{"Filter": "@Level = 'Error'", "FilterNonStrict": "x"}],
                                               "Links": {}, "OwnerId": None}])
@@ -219,7 +221,7 @@ def test_signals_metrics_and_server_info(seq):
                                     "filters": [{"filter": "@Level = 'Error'"}]}]
     metrics = run(server.list_metrics(filter="Keys(@Definitions)[?] like 'http.%'", groups=["@Resource.service.name"]))
     q = seq.requests[-1].url.params
-    assert q["groups"] == "@Resource.service.name" and metrics["Metrics"][0]["Unit"] == "s"
+    assert q["groups"] == "@Resource.service.name" and metrics["metrics"][0]["Unit"] == "s" and metrics["count"] == 1
     dims = run(server.list_metric_dimensions(metric="http.server.request.duration"))
     assert dims["dimensions"][0]["Accessor"] == "http.route"
     values = run(server.list_metric_dimensions(values_of="http.route"))
@@ -258,3 +260,12 @@ def test_api_get_stays_below_api_and_marks_raw_values(seq):
     res = run(server.mcp.call_tool("api_get", {"path": "/api/events/event-1"}))
     text = text_of(res)
     assert "<untrusted>Payment failed" in text and '"Links"' not in text
+
+
+def test_builtin_columns_stay_unmarked_and_error_text_is_clean():
+    out = shape.table({"Columns": ["@Level", "n", "Application"], "Rows": [["Error", 3, "shop"]]}, 10, lambda t: f"<u>{t}</u>")
+    assert out["rows"] == [["Error", 3, "<u>shop</u>"]]
+    req = httpx.Request("GET", "https://seq.example.test/api/data")
+    msg = __import__("seq_mcp.client", fromlist=["format_error"]).format_error(
+        httpx.Response(400, json={"Error": "Syntax error: expected `stream`."}, request=req))
+    assert ".." not in msg and msg.endswith("Fix the filter / query and try again.")
