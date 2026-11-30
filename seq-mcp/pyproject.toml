@@ -1,0 +1,29 @@
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
+
+[project]
+name = "seq-mcp"
+version = "0.1.0"
+description = "Read-only MCP server for Seq (Datalust) - search events, Seq SQL queries, traces and metrics over the Seq HTTP API, with untrusted log text marked"
+readme = "README.md"
+requires-python = ">=3.14"
+license = "MIT"
+authors = [{ name = "cai", email = "cai@nohub.lol" }]
+keywords = ["mcp", "seq", "datalust", "logging", "observability", "traces"]
+dependencies = [
+    "mcp[cli]>=2.3,<3",
+    "httpx>=0.28",
+]
+
+[project.scripts]
+seq-mcp = "seq_mcp.server:main"
+
+[tool.poetry]
+packages = [{ include = "seq_mcp", from = "src" }]
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
