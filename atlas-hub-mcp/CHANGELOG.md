@@ -5,6 +5,13 @@ All notable changes to atlas-hub-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-11-30
+
+### Changed
+
+- Dependencies (each release at least 7 days old): sse-starlette 3.7.1, Poetry 2.5.2 in the image.
+- Held back by the 7-day rule: httpx 0.29.0, packaging 26.4, typer 0.29.3, uvicorn 0.55.0 (and cosign-installer v4.1.4 in CI) until they are a week old.
+
 ## [1.0.1] - 2026-11-28
 
 ### Changed
