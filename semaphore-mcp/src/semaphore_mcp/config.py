@@ -27,6 +27,7 @@ class Settings:
     base_url: str
     api_token: str
     allow_write: bool = False
+    allow_delete: bool = False
     confirm_write: bool = True
     default_project: int | None = None
     transport: str = "stdio"
@@ -73,6 +74,7 @@ class Settings:
             base_url=url,
             api_token=env["SEMAPHORE_API_TOKEN"].strip(),
             allow_write=_bool_env(env, "SEMAPHORE_ALLOW_WRITE", False),
+            allow_delete=_bool_env(env, "SEMAPHORE_ALLOW_DELETE", False),
             confirm_write=_bool_env(env, "SEMAPHORE_CONFIRM_WRITE", True),
             default_project=default_project,
             transport=transport,

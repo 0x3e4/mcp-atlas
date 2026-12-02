@@ -5,6 +5,27 @@ All notable changes to semaphore-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-02
+
+First stable release.
+
+### Added
+
+- Set up automation, behind `SEMAPHORE_ALLOW_WRITE` and confirmed first: `save_template` (create, or change
+  only the fields given, with an old → new preview; survey questions, arguments, build / deploy types),
+  `save_inventory`, `save_environment` (extra vars and environment variables), `save_repository`,
+  `save_schedule` (create, change, pause / resume) and `save_view`.
+- `delete_object` for templates, inventories, variable groups, repositories, schedules and views, behind
+  the new `SEMAPHORE_ALLOW_DELETE`; it always asks, even with `SEMAPHORE_CONFIRM_WRITE=false`.
+- `list_schedules`: a template's cron schedules.
+
+### Security
+
+- No tool writes access keys or secret values. `save_environment` refuses variable names that look like
+  secrets and never sends the group's secrets back; `save_repository` refuses Git URLs with credentials.
+- A change sends the object back with only the given fields replaced; read-only fields from the API
+  (last task, key objects) are not sent.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

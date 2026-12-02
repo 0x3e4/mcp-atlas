@@ -3,10 +3,12 @@
 Transport defaults to ``stdio`` (for Claude Code); set ``MCP_TRANSPORT=streamable-http`` for an
 always-on HTTP server.
 
-Reads: server info, projects, templates, tasks (history, status, output), inventories, environments,
-repositories, access keys (names only) and a raw ``semaphore_get`` escape hatch. Writes (opt-in behind
-``SEMAPHORE_ALLOW_WRITE``): start a task from a template and stop a running task. Every write first
-returns a preview + confirm code unless ``SEMAPHORE_CONFIRM_WRITE=false``.
+Reads: server info, projects, templates, schedules, tasks (history, status, output), inventories,
+environments, repositories, access keys (names only) and a raw ``semaphore_get`` escape hatch. Writes (opt-in
+behind ``SEMAPHORE_ALLOW_WRITE``): run / stop tasks, and create or change templates, inventories, variable
+groups (environments), repositories, schedules and views. Deletes need ``SEMAPHORE_ALLOW_DELETE`` as well and
+always ask. Every write first returns a preview + confirm code unless ``SEMAPHORE_CONFIRM_WRITE=false``.
+Access keys and secret values stay in the Semaphore UI: no tool writes them.
 """
 
 from __future__ import annotations
@@ -14,14 +16,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import sys
+from dataclasses import dataclass
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from . import __version__
+from ._atlas_guard import _SECRET_KEY as _GUARD_SECRET_NAME  # noqa: PLC2701 - the guard's secret-name pattern
 from ._atlas_guard import harden, run_http
 from .client import ApiClient, ApiError
 from .config import ConfigError, Settings
@@ -32,6 +37,8 @@ mcp = MCPServer(
         "Semaphore UI runs Ansible playbooks, Terraform/OpenTofu and shell scripts as 'tasks' started from "
         "'templates' inside 'projects'. Most tools take project_id; it may be omitted when "
         "SEMAPHORE_PROJECT_ID is set. Typical flow: list_templates → run_task → get_task / get_task_output. "
+        "To set up automation: save_repository / save_inventory / save_environment → save_template → "
+        "save_schedule. "
         "Write tools need the user's confirmation: the first call changes nothing and returns a preview "
         "with a confirm_code. Show the user a short overview of what will change, end with 'Confirm it?', "
         "and only after they say yes repeat the call with confirm=<code>."
@@ -67,9 +74,13 @@ _CONFIRM_DESC = (
 )
 
 
-def _confirm(tool: str, change: dict[str, Any], summary: str, code: str | None) -> dict[str, Any] | None:
-    """Return a preview the agent must confirm with the user, or None when the write may run."""
-    if not _get_client().settings.confirm_write:
+def _confirm(tool: str, change: dict[str, Any], summary: str, code: str | None, *,
+             always: bool = False) -> dict[str, Any] | None:
+    """Return a preview the agent must confirm with the user, or None when the write may run.
+
+    ``always=True`` (deletes) asks even when SEMAPHORE_CONFIRM_WRITE=false.
+    """
+    if not _get_client().settings.confirm_write and not always:
         return None
     raw = json.dumps([tool, change], sort_keys=True, default=str).encode()
     expected = hmac.new(_CONFIRM_KEY, raw, hashlib.sha256).hexdigest()[:12]
@@ -429,13 +440,302 @@ async def stop_task(
     return {"stopped": True, "task": _pick(task, _TASK_FIELDS)}
 
 
+# ---- tools: create / change / delete project objects ------------------------
+
+_APP = re.compile(r"^[a-z0-9_-]{1,32}$")
+_CRON = re.compile(r"^\S+(\s+\S+){4,5}$")
+_URL_CREDENTIALS = re.compile(r"^[a-z][a-z0-9+.-]*://[^/@\s]+:[^/@\s]*@", re.I)
+_SURVEY_TYPES = ("", "int", "enum", "select", "secret", "text")
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """A project object the save_* / delete_object tools manage."""
+
+    path: str  # collection path below /project/{pid}/
+    label: str  # human label
+    fields: tuple[str, ...]  # attributes a PUT / POST accepts (from the API spec's *Request schema)
+    required: tuple[str, ...]  # needed to create one
+    name_field: str = "name"
+    drop_on_update: tuple[str, ...] = ()  # read back from GET but must not be sent back
+
+
+_KINDS: dict[str, _Kind] = {
+    "template": _Kind(
+        "templates", "template",
+        ("name", "app", "playbook", "repository_id", "inventory_id", "environment_id", "view_id", "description",
+         "git_branch", "arguments", "allow_override_args_in_task", "survey_vars", "working_directory", "type",
+         "start_version", "build_template_id", "autorun", "suppress_success_alerts", "suppress_error_alerts",
+         "limit", "vaults", "task_params"),
+        ("name", "app", "playbook", "repository_id"),
+    ),
+    "inventory": _Kind("inventory", "inventory",
+                       ("name", "type", "inventory", "ssh_key_id", "become_key_id", "repository_id"),
+                       ("name", "type")),
+    "environment": _Kind("environment", "variable group (environment)", ("name", "json", "env"), ("name",),
+                         drop_on_update=("secrets", "password")),
+    "repository": _Kind("repositories", "repository", ("name", "git_url", "git_branch", "ssh_key_id"),
+                        ("name", "git_url", "git_branch", "ssh_key_id")),
+    "schedule": _Kind("schedules", "schedule", ("name", "template_id", "cron_format", "active", "type", "run_at",
+                                                "task_params"),
+                      ("template_id", "cron_format")),
+    "view": _Kind("views", "view", ("title", "position"), ("title",), name_field="title"),
+}
+
+
+def _secret_name(name: str) -> bool:
+    return bool(_GUARD_SECRET_NAME.match(name)) or any(
+        part in name.lower() for part in ("password", "passwd", "secret", "token", "apikey", "api_key", "private"))
+
+
+def _changes(**values: Any) -> dict[str, Any]:
+    return {k: v for k, v in values.items() if v is not None}
+
+
+async def _save(kind_name: str, object_id: int | None, project_id: int | None, changes: dict[str, Any],
+                tool: str, confirm: str | None) -> dict[str, Any]:
+    """Create (no id) or change (id) one project object, with a preview of exactly what will be sent."""
+    _require_write()
+    kind = _KINDS[kind_name]
+    pid = _project(project_id)
+    client = _get_client()
+    if not changes:
+        raise ValueError(f"Nothing to set for the {kind.label}.")
+    if object_id is None:
+        missing = [f for f in kind.required if changes.get(f) in (None, "")]
+        if missing:
+            raise ValueError(f"Creating a {kind.label} needs: {', '.join(missing)}.")
+        body = {**changes, "project_id": pid}
+        name = changes.get(kind.name_field) or ""
+        summary = f"Create {kind.label} '{name}' in project {pid}."
+        change = {"project_id": pid, "kind": kind_name, "create": changes}
+        if preview := _confirm(tool, change, summary, confirm):
+            return preview
+        created = await client.post(f"/project/{pid}/{kind.path}", json=body) or {}
+        return {"created": True, "kind": kind_name, kind_name: created}
+
+    current = await client.get(f"/project/{pid}/{kind.path}/{object_id}") or {}
+    if not isinstance(current, dict) or not current:
+        raise ValueError(f"No {kind.label} {object_id} in project {pid}.")
+    diff = {k: {"from": current.get(k), "to": v} for k, v in changes.items() if current.get(k) != v}
+    if not diff:
+        return {"changed": False, "kind": kind_name, "id": object_id, "note": "Already set that way; nothing sent."}
+    body = {k: current[k] for k in kind.fields if k in current and k not in kind.drop_on_update}
+    body.update(changes)
+    body.update({"id": object_id, "project_id": pid})
+    name = current.get(kind.name_field) or object_id
+    summary = f"Change {kind.label} '{name}' (id {object_id}) in project {pid}: {', '.join(diff)}."
+    change = {"project_id": pid, "kind": kind_name, "id": object_id, "set": changes}
+    if preview := _confirm(tool, change, summary, confirm):
+        preview["diff"] = diff
+        return preview
+    await client.put(f"/project/{pid}/{kind.path}/{object_id}", json=body)
+    after = await client.get(f"/project/{pid}/{kind.path}/{object_id}") or {}
+    return {"changed": True, "kind": kind_name, "id": object_id, "diff": diff, kind_name: after}
+
+
+@mcp.tool()
+async def list_schedules(
+    template_id: Annotated[int, Field(description="Template whose schedules to list (see list_templates).")],
+    project_id: ProjectId = None,
+) -> dict[str, Any]:
+    """Cron schedules of a template: when it runs automatically, and whether each schedule is active."""
+    pid = _project(project_id)
+    data = _as_list(await _get_client().get(f"/project/{pid}/templates/{template_id}/schedules"))
+    return _shape(data, ("id", "name", "cron_format", "active", "type", "run_at", "template_id"), False)
+
+
+@mcp.tool()
+async def save_template(
+    template_id: Annotated[int | None, Field(description="Template to change; omit to create a new one.")] = None,
+    project_id: ProjectId = None,
+    name: Annotated[str | None, Field(description="Template name (required to create).")] = None,
+    app: Annotated[str | None, Field(description="Runner: ansible (default for new templates), terraform, tofu, terragrunt, bash, powershell, python, pulumi.")] = None,
+    playbook: Annotated[str | None, Field(description="Playbook / script path inside the repository, e.g. 'site.yml' (required to create).")] = None,
+    repository_id: Annotated[int | None, Field(description="Repository (see list_repositories; required to create).")] = None,
+    inventory_id: Annotated[int | None, Field(description="Inventory (see list_inventories); Ansible templates need one.")] = None,
+    environment_id: Annotated[int | None, Field(description="Variable group (see list_environments).")] = None,
+    view_id: Annotated[int | None, Field(description="View (tab) the template appears under.")] = None,
+    description: Annotated[str | None, Field(description="Description shown in Semaphore.")] = None,
+    git_branch: Annotated[str | None, Field(description="Branch to check out (else the repository's).")] = None,
+    arguments: Annotated[list[str] | None, Field(description="Extra CLI arguments, e.g. ['--forks', '10'].")] = None,
+    allow_override_args_in_task: Annotated[bool | None, Field(description="Let a task run override arguments / limit.")] = None,
+    limit: Annotated[str | None, Field(description="Default Ansible --limit host pattern.")] = None,
+    survey_vars: Annotated[list[dict[str, Any]] | None, Field(description="Questions asked before each run: [{\"name\": \"version\", \"title\": \"Version\", \"type\": \"text\"|\"int\"|\"enum\"|\"select\"|\"secret\"|\"\", \"required\": true, \"default_value\": \"…\", \"values\": [{\"name\": …, \"value\": …}]}]. Replaces the whole list.")] = None,
+    working_directory: Annotated[str | None, Field(description="Working directory inside the repository.")] = None,
+    type: Annotated[str | None, Field(description="'' (task), 'build' or 'deploy'.")] = None,
+    start_version: Annotated[str | None, Field(description="Build templates: first version number.")] = None,
+    build_template_id: Annotated[int | None, Field(description="Deploy templates: the build template they deploy.")] = None,
+    autorun: Annotated[bool | None, Field(description="Deploy templates: run after each successful build.")] = None,
+    suppress_success_alerts: Annotated[bool | None, Field(description="No alert on success.")] = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create or change a task template (WRITE — requires SEMAPHORE_ALLOW_WRITE).
+
+    Without template_id a new template is created; with it, only the fields you pass change (the preview
+    shows old → new). Needs a project role that may manage templates (Manager / Owner).
+    """
+    if app is not None and not _APP.match(app):
+        raise ValueError("app must be a runner name such as ansible, terraform, tofu, bash, powershell, python.")
+    if type is not None and type not in ("", "build", "deploy"):
+        raise ValueError("type must be '', 'build' or 'deploy'.")
+    if survey_vars is not None:
+        for var in survey_vars:
+            if not isinstance(var, dict) or not var.get("name"):
+                raise ValueError("Each survey var needs at least a name.")
+            if var.get("type", "") not in _SURVEY_TYPES:
+                raise ValueError(f"Survey var type must be one of {_SURVEY_TYPES}; got {var.get('type')!r}.")
+    changes = _changes(
+        name=name, app=app or ("ansible" if template_id is None else None), playbook=playbook,
+        repository_id=repository_id, inventory_id=inventory_id, environment_id=environment_id, view_id=view_id,
+        description=description, git_branch=git_branch,
+        arguments=json.dumps(arguments) if arguments is not None else None,
+        allow_override_args_in_task=allow_override_args_in_task, limit=limit, survey_vars=survey_vars,
+        working_directory=working_directory, type=type, start_version=start_version,
+        build_template_id=build_template_id, autorun=autorun, suppress_success_alerts=suppress_success_alerts,
+    )
+    if template_id is not None and list(changes) == []:
+        raise ValueError("Nothing to change: pass at least one field.")
+    return await _save("template", template_id, project_id, changes, "save_template", confirm)
+
+
+@mcp.tool()
+async def save_inventory(
+    inventory_id: Annotated[int | None, Field(description="Inventory to change; omit to create one.")] = None,
+    project_id: ProjectId = None,
+    name: Annotated[str | None, Field(description="Inventory name (required to create).")] = None,
+    type: Annotated[str | None, Field(description="static (INI text), static-yaml, file (path in a repository) or terraform-workspace (required to create).")] = None,
+    inventory: Annotated[str | None, Field(description="The inventory: INI / YAML text for static types, the file path for 'file', the workspace name for 'terraform-workspace'.")] = None,
+    ssh_key_id: Annotated[int | None, Field(description="Access key used to connect to the hosts (see list_keys).")] = None,
+    become_key_id: Annotated[int | None, Field(description="Access key for become / sudo.")] = None,
+    repository_id: Annotated[int | None, Field(description="Repository holding the inventory file (type 'file').")] = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create or change an inventory (WRITE — requires SEMAPHORE_ALLOW_WRITE). Only the fields you pass change."""
+    if type is not None and type not in ("static", "static-yaml", "file", "terraform-workspace"):
+        raise ValueError("type must be static, static-yaml, file or terraform-workspace.")
+    changes = _changes(name=name, type=type, inventory=inventory, ssh_key_id=ssh_key_id,
+                       become_key_id=become_key_id, repository_id=repository_id)
+    return await _save("inventory", inventory_id, project_id, changes, "save_inventory", confirm)
+
+
+@mcp.tool()
+async def save_environment(
+    environment_id: Annotated[int | None, Field(description="Variable group to change; omit to create one.")] = None,
+    project_id: ProjectId = None,
+    name: Annotated[str | None, Field(description="Name (required to create).")] = None,
+    extra_vars: Annotated[dict[str, Any] | None, Field(description="Ansible extra vars, e.g. {\"env\": \"prod\"}. Replaces the whole set.")] = None,
+    env_vars: Annotated[dict[str, str] | None, Field(description="Environment variables for the task process. Replaces the whole set.")] = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create or change a variable group / environment (WRITE — requires SEMAPHORE_ALLOW_WRITE).
+
+    Only plain values: names that look like secrets (password, token, secret, key …) are refused. Put secrets
+    into the group's secret fields in the Semaphore UI; this tool never reads or changes them.
+    """
+    for label, values in (("extra_vars", extra_vars), ("env_vars", env_vars)):
+        bad = sorted(k for k in (values or {}) if _secret_name(str(k)))
+        if bad:
+            raise ValueError(f"{label} {bad} look like secrets; set them as secrets in the Semaphore UI instead.")
+    changes = _changes(name=name, json=json.dumps(extra_vars) if extra_vars is not None else None,
+                       env=json.dumps(env_vars) if env_vars is not None else None)
+    return await _save("environment", environment_id, project_id, changes, "save_environment", confirm)
+
+
+@mcp.tool()
+async def save_repository(
+    repository_id: Annotated[int | None, Field(description="Repository to change; omit to create one.")] = None,
+    project_id: ProjectId = None,
+    name: Annotated[str | None, Field(description="Name (required to create).")] = None,
+    git_url: Annotated[str | None, Field(description="Clone URL, e.g. git@git.example.com:ops/ansible.git (required to create; no credentials in the URL).")] = None,
+    git_branch: Annotated[str | None, Field(description="Branch (required to create).")] = None,
+    ssh_key_id: Annotated[int | None, Field(description="Access key for the clone (see list_keys; a 'None' key for public repos). Required to create.")] = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create or change a Git repository entry (WRITE — requires SEMAPHORE_ALLOW_WRITE)."""
+    if git_url and _URL_CREDENTIALS.match(git_url):
+        raise ValueError("git_url carries credentials; use an access key (ssh_key_id) instead.")
+    changes = _changes(name=name, git_url=git_url, git_branch=git_branch, ssh_key_id=ssh_key_id)
+    return await _save("repository", repository_id, project_id, changes, "save_repository", confirm)
+
+
+@mcp.tool()
+async def save_schedule(
+    schedule_id: Annotated[int | None, Field(description="Schedule to change; omit to create one.")] = None,
+    project_id: ProjectId = None,
+    template_id: Annotated[int | None, Field(description="Template to run (required to create).")] = None,
+    cron_format: Annotated[str | None, Field(description="Cron expression, e.g. '0 3 * * 1-5' (03:00 on weekdays). Required to create.")] = None,
+    name: Annotated[str | None, Field(description="Name of the schedule.")] = None,
+    active: Annotated[bool | None, Field(description="Whether the schedule runs (false = paused).")] = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create, change, pause or resume a cron schedule (WRITE — requires SEMAPHORE_ALLOW_WRITE).
+
+    A schedule starts tasks on its own; check the cron expression and the template in the preview.
+    """
+    if cron_format is not None and not _CRON.match(cron_format.strip()):
+        raise ValueError("cron_format needs 5 fields (minute hour day month weekday), e.g. '0 3 * * 1-5'.")
+    changes = _changes(template_id=template_id, cron_format=cron_format.strip() if cron_format else None,
+                       name=name, active=active)
+    if schedule_id is None and "active" not in changes:
+        changes["active"] = True
+    return await _save("schedule", schedule_id, project_id, changes, "save_schedule", confirm)
+
+
+@mcp.tool()
+async def save_view(
+    view_id: Annotated[int | None, Field(description="View to change; omit to create one.")] = None,
+    project_id: ProjectId = None,
+    title: Annotated[str | None, Field(description="Title of the view (tab) that groups templates (required to create).")] = None,
+    position: Annotated[int | None, Field(description="Order among the views.")] = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create or rename / reorder a view, the tabs templates are grouped under (WRITE — requires
+    SEMAPHORE_ALLOW_WRITE). Assign templates with save_template(view_id=…)."""
+    changes = _changes(title=title, position=position)
+    return await _save("view", view_id, project_id, changes, "save_view", confirm)
+
+
+@mcp.tool()
+async def delete_object(
+    kind: Annotated[str, Field(description="template, inventory, environment, repository, schedule or view.")],
+    object_id: Annotated[int, Field(description="Id of the object to delete.")],
+    project_id: ProjectId = None,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Delete a template, inventory, variable group, repository, schedule or view (WRITE, destructive —
+    requires SEMAPHORE_ALLOW_WRITE and SEMAPHORE_ALLOW_DELETE).
+
+    Always asks first, even with SEMAPHORE_CONFIRM_WRITE=false. Deleting a template also removes its task
+    history; Semaphore refuses to delete an inventory, repository or variable group still used by templates.
+    """
+    _require_write()
+    if not _get_client().settings.allow_delete:
+        raise ValueError("Deletes are disabled. Set SEMAPHORE_ALLOW_DELETE=true (on top of SEMAPHORE_ALLOW_WRITE).")
+    if kind not in _KINDS:
+        raise ValueError(f"kind must be one of {', '.join(_KINDS)}.")
+    spec = _KINDS[kind]
+    pid = _project(project_id)
+    current = await _get_client().get(f"/project/{pid}/{spec.path}/{object_id}") or {}
+    if not isinstance(current, dict) or not current:
+        raise ValueError(f"No {spec.label} {object_id} in project {pid}.")
+    name = current.get(spec.name_field) or object_id
+    warning = " Its task history goes with it." if kind == "template" else ""
+    summary = f"DELETE {spec.label} '{name}' (id {object_id}) in project {pid}.{warning}"
+    change = {"project_id": pid, "kind": kind, "id": object_id, "name": name}
+    if preview := _confirm("delete_object", change, summary, confirm, always=True):
+        return preview
+    await _get_client().delete(f"/project/{pid}/{spec.path}/{object_id}")
+    return {"deleted": True, "kind": kind, "id": object_id, "name": name}
+
+
 # ---- security guard (shared across mcp-atlas, see _atlas_guard.py) ---------
 
 GUARD = harden(
     mcp, server="semaphore-mcp", version=__version__, errors=(ApiError,),
     # Task logs, task notes and template descriptions are written by other people / playbooks.
     untrusted_keys={"output", "message", "description"},
-    destructive={"stop_task"},
+    destructive={"stop_task", "delete_object"},
 )
 
 

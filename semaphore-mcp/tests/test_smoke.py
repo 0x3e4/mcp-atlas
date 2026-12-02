@@ -27,10 +27,19 @@ EXPECTED_TOOLS = {
     "list_repositories",
     "list_keys",
     "semaphore_get",
+    "list_schedules",
     "run_task",
     "stop_task",
+    "save_template",
+    "save_inventory",
+    "save_environment",
+    "save_repository",
+    "save_schedule",
+    "save_view",
+    "delete_object",
 }
-WRITE_TOOLS = {"run_task", "stop_task"}
+WRITE_TOOLS = {"run_task", "stop_task", "save_template", "save_inventory", "save_environment", "save_repository",
+               "save_schedule", "save_view", "delete_object"}
 
 BASE = {"SEMAPHORE_URL": "https://semaphore.example.com", "SEMAPHORE_API_TOKEN": "tok-123456789"}
 

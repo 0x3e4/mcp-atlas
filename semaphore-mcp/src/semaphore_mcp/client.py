@@ -57,6 +57,14 @@ class ApiClient:
         """POST ``json`` to ``path``."""
         return await self._request("POST", path, json=json)
 
+    async def put(self, path: str, json: Any) -> Any:
+        """PUT ``json`` to ``path`` (Semaphore answers 204 on success)."""
+        return await self._request("PUT", path, json=json)
+
+    async def delete(self, path: str) -> Any:
+        """DELETE ``path``."""
+        return await self._request("DELETE", path)
+
     async def _request(
         self,
         method: str,

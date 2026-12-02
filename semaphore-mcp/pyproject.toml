@@ -4,7 +4,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "semaphore-mcp"
-version = "0.1.0"
+version = "1.0.0"
 description = "MCP server for Semaphore UI — templates, task runs and their output; optional run/stop behind a write switch"
 readme = "README.md"
 requires-python = ">=3.14"

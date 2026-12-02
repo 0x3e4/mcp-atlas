@@ -26,7 +26,7 @@ switch on its write tools (see [Write tools & confirmation](#write-tools--confir
 | [netbox-mcp](netbox-mcp/) | [1.3.3](netbox-mcp/CHANGELOG.md) | Query a **NetBox** DCIM/IPAM source of truth over its REST API — devices and interfaces, IP addresses and prefixes, virtual machines, and the site/rack/VLAN/VRF/cluster/tenant catalogs, plus a raw `netbox_get` escape hatch. Optional **write** tools (create/update IP addresses, assign the next free IP, update devices, add journal entries) behind `NETBOX_ALLOW_WRITE`. |
 | [atlas-hub-mcp](atlas-hub-mcp/) | [1.0.3](atlas-hub-mcp/CHANGELOG.md) | **For local models only:** one small server in front of the others (or a gateway) that gives the model five tools instead of hundreds — `search_tools` across all servers, `describe_tool`, `call_read_tool`, `call_write_tool` — so tool definitions no longer eat the context. Keyword search, optional semantic search via an embeddings endpoint; reads and writes stay apart and every write keeps its confirmation. Claude Code and the Claude API search tools on their own and don't need it. |
 | [vcenter-mcp](vcenter-mcp/) | [1.3.3](vcenter-mcp/CHANGELOG.md) | Query a **VMware vCenter** server over the vSphere Automation REST API — VMs and power state, hosts, clusters, datastores, networks, resource pools, and appliance version/health, plus a raw `vcenter_get` escape hatch. Optional **write** tools (VM guest shutdown/reboot, hard power actions) behind `VCENTER_ALLOW_WRITE`. |
-| [semaphore-mcp](semaphore-mcp/) | [0.1.0](semaphore-mcp/CHANGELOG.md) | Query **Semaphore UI** (Ansible / Terraform / OpenTofu / shell runner) over its REST API — projects, task templates with their last run, task history filtered by template and status, a task's console log (tail / grep for `fatal`, `PLAY RECAP` …), inventories, variable groups, repositories and key names, plus a raw `semaphore_get` escape hatch. Task logs come back marked `<untrusted>`. Optional **write** tools (start a run from a template — dry run, limit, tags, extra vars — and stop a running task) behind `SEMAPHORE_ALLOW_WRITE`. |
+| [semaphore-mcp](semaphore-mcp/) | [1.0.0](semaphore-mcp/CHANGELOG.md) | Query **Semaphore UI** (Ansible / Terraform / OpenTofu / shell runner) over its REST API — projects, task templates with their last run, task history filtered by template and status, a task's console log (tail / grep for `fatal`, `PLAY RECAP` …), inventories, variable groups, repositories and key names, plus a raw `semaphore_get` escape hatch. Task logs come back marked `<untrusted>`. Optional **write** tools behind `SEMAPHORE_ALLOW_WRITE`: start a run from a template (dry run, limit, tags, extra vars) and stop a running task, and set up automation — create or change task templates (incl. survey questions), inventories, variable groups, repositories, cron schedules and views. Deletes behind `SEMAPHORE_ALLOW_DELETE`; access keys and secrets stay in the UI. |
 
 ## Using a server
 
@@ -56,11 +56,12 @@ Every server has a small set of **opt-in write tools**, configured per server in
 The confirm code is enforced by the server, not just requested from the agent: it is bound to the
 exact tool and arguments it was issued for, so the change that runs is the one you confirmed, and a
 changed request needs a fresh confirmation (codes also expire when the server restarts). The
-credential still needs write rights upstream — each README lists them. Only three servers can delete,
+credential still needs write rights upstream — each README lists them. Only four servers can delete,
 each behind its own switch on top of the write switch: netscaler-mcp (traffic-management objects: LB,
 CS, SSL, rewrite / responder, GSLB, DNS; `NETSCALER_ALLOW_DELETE`), fortigate-mcp (config objects
-and policies; `FORTIGATE_ALLOW_DELETE`) and azure-devops-mcp (work items, wiki pages, branches;
-`AZDO_ALLOW_DELETE`). A delete always asks for confirmation, even with
+and policies; `FORTIGATE_ALLOW_DELETE`), azure-devops-mcp (work items, wiki pages, branches;
+`AZDO_ALLOW_DELETE`) and semaphore-mcp (templates, inventories, variable groups, repositories, schedules,
+views; `SEMAPHORE_ALLOW_DELETE`). A delete always asks for confirmation, even with
 `<PREFIX>_CONFIRM_WRITE=false`, and the switch is per instance, so it can be on for one user only.
 azure-devops-mcp gates its other sensitive writes the same way — pushes, PR merges and policy
 bypasses, PR votes, pipelines and releases each have a switch of their own (see its README) — and so
