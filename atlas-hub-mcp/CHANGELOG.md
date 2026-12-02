@@ -5,6 +5,13 @@ All notable changes to atlas-hub-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-02
+
+### Changed
+
+- Dependencies (each release at least 7 days old): packaging 26.4, cosign-installer v4.1.4 in CI.
+- Held back by the 7-day rule: httpx 0.29.0, typer 0.29.3, uvicorn 0.55.0, httpx2 / httpcore2 2.17.0, opentelemetry-api 1.45.3 and cryptography 51.0.0 until they are a week old.
+
 ## [1.0.2] - 2026-11-30
 
 ### Changed

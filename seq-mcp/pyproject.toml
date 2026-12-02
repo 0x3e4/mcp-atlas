@@ -4,7 +4,7 @@ build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "seq-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read-only MCP server for Seq (Datalust) - search events, Seq SQL queries, traces and metrics over the Seq HTTP API, with untrusted log text marked"
 readme = "README.md"
 requires-python = ">=3.14"
