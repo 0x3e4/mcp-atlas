@@ -60,6 +60,7 @@ jobs:
           - netscaler-console-mcp
           - netscaler-mcp
           - prtg-mcp
+          - semaphore-mcp
           - seq-mcp
           - snipeit-mcp
           - vcenter-mcp
@@ -101,6 +102,7 @@ jobs:
           - netscaler-console-mcp
           - netscaler-mcp
           - prtg-mcp
+          - semaphore-mcp
           - seq-mcp
           - snipeit-mcp
           - vcenter-mcp

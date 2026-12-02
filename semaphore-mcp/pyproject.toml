@@ -1,0 +1,29 @@
+[build-system]
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
+
+[project]
+name = "semaphore-mcp"
+version = "0.1.0"
+description = "MCP server for Semaphore UI — templates, task runs and their output; optional run/stop behind a write switch"
+readme = "README.md"
+requires-python = ">=3.14"
+license = "MIT"
+authors = [{ name = "cai", email = "cai@nohub.lol" }]
+keywords = ["mcp", "semaphore", "ansible", "terraform", "automation"]
+dependencies = [
+    "mcp[cli]>=2.3,<3",
+    "httpx>=0.28",
+]
+
+[project.scripts]
+semaphore-mcp = "semaphore_mcp.server:main"
+
+[tool.poetry]
+packages = [{ include = "semaphore_mcp", from = "src" }]
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=9"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
