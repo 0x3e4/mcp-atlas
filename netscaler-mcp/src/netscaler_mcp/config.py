@@ -25,11 +25,11 @@ DEFAULT_INSTANCE = "default"
 # the row cap belong to the server and stay shared.
 INSTANCE_KEYS = (
     "BASE_URL", "USER", "PASSWORD", "AUTH_MODE", "SESSION_TIMEOUT", "TIMEOUT", "VERIFY_SSL",
-    "CA_BUNDLE", "ALLOW_WRITE", "ALLOW_DELETE", "CONFIRM_WRITE", "EXPORT_DIR", "WRITE_CONCURRENCY", "BULK_BIND",
+    "CA_BUNDLE", "ALLOW_WRITE", "ALLOW_DELETE", "ALLOW_SYSTEM", "CONFIRM_WRITE", "EXPORT_DIR", "WRITE_CONCURRENCY", "BULK_BIND",
 )
 _INSTANCE_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 # Every NETSCALER_* variable the server reads itself; an instance prefix must not produce one of them.
-_GLOBAL_KEYS = frozenset(INSTANCE_KEYS) | {"INSTANCES", "DEFAULT_INSTANCE", "MAX_ROWS"}
+_GLOBAL_KEYS = frozenset(INSTANCE_KEYS) | {"INSTANCES", "DEFAULT_INSTANCE", "MAX_ROWS", "AREAS", "DISABLED_AREAS"}
 
 
 class ConfigError(RuntimeError):
@@ -54,6 +54,8 @@ class Settings:
     ca_bundle: str = ""
     allow_write: bool = False
     allow_delete: bool = False
+    # Box-level writes (network, system users, features/modes, HA, packet traces): on top of allow_write.
+    allow_system: bool = False
     confirm_write: bool = True
     export_dir: str = ""
     # Rule writes (binds / unbinds / learned-data deletes) in flight at once; 1 = one after another.
@@ -106,6 +108,7 @@ class Settings:
             ca_bundle=env.get("NETSCALER_CA_BUNDLE", "").strip(),
             allow_write=_bool_env(env, "NETSCALER_ALLOW_WRITE", False),
             allow_delete=_bool_env(env, "NETSCALER_ALLOW_DELETE", False),
+            allow_system=_bool_env(env, "NETSCALER_ALLOW_SYSTEM", False),
             confirm_write=_bool_env(env, "NETSCALER_CONFIRM_WRITE", True),
             export_dir=env.get("NETSCALER_EXPORT_DIR", "").strip(),
             write_concurrency=_concurrency(env),

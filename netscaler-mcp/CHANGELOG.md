@@ -5,6 +5,53 @@ All notable changes to netscaler-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-09
+
+### Added
+
+- About 90 more object kinds and 60 more bindings for the generic tools (`get_object`, `list_objects`,
+  `add_object`, `update_object`, `set_object_state`, `change_bindings`, `delete_object`): transform, integrated
+  caching, compression, authentication (authn vservers, LDAP / RADIUS / SAML / OAuth / TACACS / cert / Negotiate
+  actions, policies, labels, login schemas, authn profiles), authorization and AAA-TM session / traffic
+  policies, AAA users and groups, audit syslog / nslog / message actions, rate limiting (limit identifiers /
+  selectors, stream selectors / identifiers), AppQoE, spillover, TCP / HTTP / net / LB profiles, LB groups,
+  CS policy labels, HTTP callouts, URL sets, policy maps, SSL cipher groups, CRLs, OCSP responders, CA
+  certificate groups, SSL policy labels, cache redirection, content inspection (incl. ICAP profiles),
+  AppFlow and analytics profiles, network (NSIP / NSIP6, VLANs, routes, interfaces, channels, ACLs, PBR, RNAT,
+  traffic domains, IP sets, ARP, VRID) and system (users, groups, command policies, NTP, SNMP). Vservers bind
+  per feature also AppQoE, spillover, authorization, AAA-TM traffic, audit, content inspection and AppFlow
+  policies; global bindings for transform, cache, compression, audit, SSL, AppFlow, content inspection,
+  AppQoE and AAA-TM.
+- `list_kinds(area?)`: every kind and binding by feature area, with resource, key, required attributes and
+  fields, and which areas are switched off.
+- Feature areas you can switch off: `NETSCALER_DISABLED_AREAS=vpn,ha,…` or the allow-list
+  `NETSCALER_AREAS=lb,cs,ssl,…`. A switched-off area loses its tools, its kinds and bindings, and
+  `nitro_get` / `nitro_apply` refuse its resources. Unknown area names stop the server at start-up.
+- `NETSCALER_ALLOW_SYSTEM` (per instance): writes to the box-level areas network, system and ha, feature /
+  mode switches and packet traces need it on top of `NETSCALER_ALLOW_WRITE`.
+- `nitro_apply`: add / set / unset / bind / unbind / rm / action on any NITRO config resource (e.g. Gateway /
+  VPN, parameters, ACL apply), with a preview of the request and the current object (before/after per
+  attribute). `rm` needs `NETSCALER_ALLOW_DELETE` and always confirms. Never writes install / upgrade, reboot /
+  shutdown, ns config, licences, system files, backups, cluster, FIPS or partitions.
+- Operations tools: `list_features` / `set_features` (features and modes), `search_running_config`,
+  `unsaved_changes` (running vs saved configuration), `create_ssl_key` (key + CSR on the appliance, returns the
+  CSR, never the key), `ping`, `traceroute`, `list_connections`, `list_persistence_sessions` /
+  `clear_persistence_sessions`, `packet_trace` (nstrace start / stop / status), `clear_stats`,
+  `list_aaa_sessions` / `kill_aaa_sessions`, `flush_cache`, `ha_failover` (always confirmed) and `ha_sync`.
+
+### Changed
+
+- More secret attributes are masked in previews and results (LDAP bind password, RADIUS / TACACS keys, OAuth
+  client secret, cookie passphrase, …).
+- `nitro_get` refuses resources of a switched-off area.
+- The `kind` / `binding` parameter descriptions are shorter and point to `list_kinds`.
+
+### Notes
+
+- The NITRO action names of the operations tools (ping / traceroute as plain POST, `Force` for HA failover /
+  sync, `create` for keys and CSRs, `clear` / `kill` / `flush`) follow the NITRO SDKs and have not been tried on
+  a live appliance yet; attribute names follow the adc-nitro-go structs.
+
 ## [1.4.3] - 2026-12-02
 
 ### Changed

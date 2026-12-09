@@ -14,10 +14,14 @@ import ipaddress
 from dataclasses import dataclass
 from typing import Any
 
+from . import areas
 from .waf import settings_changes
 
 # Attributes whose values are secrets: never shown in previews or results.
-SECRET_ATTRS = frozenset({"passplain", "passcrypt", "password"})
+SECRET_ATTRS = frozenset({
+    "passplain", "passcrypt", "password", "ldapbinddnpassword", "radkey", "clientsecret", "tacacssecret",
+    "domainuserpasswd", "cookiepassphrase", "secret", "authkey", "pempassphrase", "challengepassword",
+})
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,8 @@ class Kind:
     update_action_attrs: frozenset[str] = frozenset()  # sent with POST ?action=update, always (cert reload)
     multi: tuple[str, ...] = ()  # several records share the key; these attributes tell them apart (DNS)
     delete_by: tuple[str, ...] = ()  # DELETE ?args= taken from the live object (monitor type, record values)
+    area: str = ""  # feature area (areas.py); NETSCALER_DISABLED_AREAS hides the kind
+    by_args: bool = False  # no GET by name: look objects up with ?args=<key>:<name> (routes)
 
     @property
     def aggregate(self) -> str:
@@ -57,97 +63,363 @@ KINDS: dict[str, Kind] = {k.name: k for k in (
     Kind("lb_vserver", "lbvserver", "name",
          ("name", "ipv46", "port", "servicetype", "curstate", "effectivestate", "lbmethod", "persistencetype",
           "timeout", "comment"),
-         required=("servicetype",), state_field="curstate"),
+         required=("servicetype",), state_field="curstate", area="lb"),
     Kind("cs_vserver", "csvserver", "name",
          ("name", "ipv46", "port", "servicetype", "curstate", "targettype", "comment"),
-         required=("servicetype",), state_field="curstate"),
+         required=("servicetype",), state_field="curstate", area="cs"),
     Kind("service", "service", "name",
          ("name", "servername", "ipaddress", "port", "servicetype", "svrstate", "comment"),
-         required=("servicetype", "port"), one_of=("ip", "servername"), state_field="svrstate", graceful=True),
+         required=("servicetype", "port"), one_of=("ip", "servername"), state_field="svrstate", graceful=True, area="lb"),
     Kind("service_group", "servicegroup", "servicegroupname",
          ("servicegroupname", "servicetype", "state", "servicegroupeffectivestate", "comment"),
-         required=("servicetype",), state_field="state", graceful=True),
+         required=("servicetype",), state_field="state", graceful=True, area="lb"),
     Kind("server", "server", "name", ("name", "ipaddress", "domain", "state", "comment"),
-         one_of=("ipaddress", "domain"), state_field="state", graceful=True),
+         one_of=("ipaddress", "domain"), state_field="state", graceful=True, area="lb"),
     Kind("cs_policy", "cspolicy", "policyname", ("policyname", "rule", "action", "logaction", "hits"),
-         required=("rule",)),
+         required=("rule",), area="cs"),
     Kind("cs_action", "csaction", "name",
          ("name", "targetlbvserver", "targetvserver", "targetvserverexpr", "hits", "referencecount", "comment"),
-         one_of=("targetlbvserver", "targetvserver", "targetvserverexpr")),
+         one_of=("targetlbvserver", "targetvserver", "targetvserverexpr"), area="cs"),
     Kind("monitor", "lbmonitor", "monitorname",
          ("monitorname", "type", "interval", "resptimeout", "retries", "destport", "httprequest", "respcode",
           "send", "recv", "secure", "state"),
-         required=("type",), ident_extra=("type",), delete_by=("type",)),
+         required=("type",), ident_extra=("type",), delete_by=("type",), area="lb"),
     # SSL
     Kind("ssl_certkey", "sslcertkey", "certkey",
          ("certkey", "cert", "key", "inform", "status", "daystoexpiration", "subject", "issuer",
           "clientcertnotafter", "expirymonitor", "notificationperiod", "linkcertkeyname"),
-         required=("cert",), update_action_attrs=_CERT_UPDATE),
+         required=("cert",), update_action_attrs=_CERT_UPDATE, area="ssl"),
     Kind("ssl_vserver", "sslvserver", "vservername",
          ("vservername", "sslprofile", "snienable", "clientauth", "ssl3", "tls1", "tls11", "tls12", "tls13"),
-         addable=False, deletable=False),
+         addable=False, deletable=False, area="ssl"),
     Kind("ssl_service", "sslservice", "servicename",
          ("servicename", "sslprofile", "snienable", "serverauth", "commonname", "tls1", "tls11", "tls12", "tls13"),
-         addable=False, deletable=False),
+         addable=False, deletable=False, area="ssl"),
     Kind("ssl_service_group", "sslservicegroup", "servicegroupname",
          ("servicegroupname", "sslprofile", "snienable", "serverauth", "commonname", "tls1", "tls11", "tls12",
           "tls13"),
-         addable=False, deletable=False),
+         addable=False, deletable=False, area="ssl"),
     Kind("ssl_profile", "sslprofile", "name",
          ("name", "sslprofiletype", "ssl3", "tls1", "tls11", "tls12", "tls13", "snienable", "serverauth",
-          "commonname", "hsts", "maxage", "denysslreneg", "sessreuse", "ecccurvebindings")),
+          "commonname", "hsts", "maxage", "denysslreneg", "sessreuse", "ecccurvebindings"), area="ssl"),
     Kind("ssl_policy", "sslpolicy", "name", ("name", "rule", "action", "reqaction", "hits", "comment"),
-         required=("rule",)),
+         required=("rule",), area="ssl"),
     Kind("ssl_action", "sslaction", "name",
          ("name", "clientauth", "clientcertverification", "clientcert", "certheader", "clientcertissuer",
-          "clientcertsubject", "ssllogprofile", "forward", "comment")),
+          "clientcertsubject", "ssllogprofile", "forward", "comment"), area="ssl"),
     # rewrite / responder
-    Kind("rewrite_policy", "rewritepolicy", "name", _POLICY_FIELDS, required=("rule", "action")),
+    Kind("rewrite_policy", "rewritepolicy", "name", _POLICY_FIELDS, required=("rule", "action"), area="rewrite"),
     Kind("rewrite_action", "rewriteaction", "name",
          ("name", "type", "target", "stringbuilderexpr", "search", "refinesearch", "hits", "comment"),
-         required=("type",)),
+         required=("type",), area="rewrite"),
     Kind("rewrite_policylabel", "rewritepolicylabel", "labelname", ("labelname", "transform", "numpol", "comment"),
-         required=("transform",)),
-    Kind("responder_policy", "responderpolicy", "name", _POLICY_FIELDS, required=("rule", "action")),
+         required=("transform",), area="rewrite"),
+    Kind("responder_policy", "responderpolicy", "name", _POLICY_FIELDS, required=("rule", "action"), area="responder"),
     Kind("responder_action", "responderaction", "name",
          ("name", "type", "target", "htmlpage", "responsestatuscode", "reasonphrase", "hits", "comment"),
-         required=("type",)),
+         required=("type",), area="responder"),
     Kind("responder_policylabel", "responderpolicylabel", "labelname",
-         ("labelname", "policylabeltype", "numpol", "comment")),
+         ("labelname", "policylabeltype", "numpol", "comment"), area="responder"),
     Kind("responder_htmlpage", "responderhtmlpage", "name", ("name", "comment"),
-         required=("src",), add_action="Import", updatable=False),
+         required=("src",), add_action="Import", updatable=False, area="responder"),
     # pattern sets, data sets, string maps, named expressions
-    Kind("policy_patset", "policypatset", "name", ("name", "indextype", "comment")),
-    Kind("policy_dataset", "policydataset", "name", ("name", "type", "indextype", "comment"), required=("type",)),
-    Kind("policy_stringmap", "policystringmap", "name", ("name", "comment")),
+    Kind("policy_patset", "policypatset", "name", ("name", "indextype", "comment"), area="policy"),
+    Kind("policy_dataset", "policydataset", "name", ("name", "type", "indextype", "comment"), required=("type",), area="policy"),
+    Kind("policy_stringmap", "policystringmap", "name", ("name", "comment"), area="policy"),
     Kind("policy_expression", "policyexpression", "name", ("name", "value", "description", "comment", "type"),
-         required=("value",)),
+         required=("value",), area="policy"),
     # GSLB
     Kind("gslb_vserver", "gslbvserver", "name",
          ("name", "servicetype", "curstate", "lbmethod", "iptype", "persistencetype", "comment"),
-         required=("servicetype",), state_field="curstate"),
+         required=("servicetype",), state_field="curstate", area="gslb"),
     Kind("gslb_service", "gslbservice", "servicename",
          ("servicename", "servicetype", "ipaddress", "servername", "port", "sitename", "state", "publicip",
           "publicport", "comment"),
-         required=("servicetype", "port", "sitename"), one_of=("ip", "servername")),
+         required=("servicetype", "port", "sitename"), one_of=("ip", "servername"), area="gslb"),
     Kind("gslb_site", "gslbsite", "sitename",
          ("sitename", "sitetype", "siteipaddress", "publicip", "metricexchange", "parentsite", "status"),
-         required=("siteipaddress",)),
+         required=("siteipaddress",), area="gslb"),
     # DNS records (several records may share a name; multi tells them apart)
     Kind("dns_a", "dnsaddrec", "hostname", ("hostname", "ipaddress", "ttl", "type"),
-         required=("ipaddress",), multi=("ipaddress",), delete_by=("ipaddress",), updatable=False),
+         required=("ipaddress",), multi=("ipaddress",), delete_by=("ipaddress",), updatable=False, area="dns"),
     Kind("dns_aaaa", "dnsaaaarec", "hostname", ("hostname", "ipv6address", "ttl", "type"),
-         required=("ipv6address",), multi=("ipv6address",), delete_by=("ipv6address",), updatable=False),
+         required=("ipv6address",), multi=("ipv6address",), delete_by=("ipv6address",), updatable=False, area="dns"),
     Kind("dns_cname", "dnscnamerec", "aliasname", ("aliasname", "canonicalname", "ttl", "type"),
-         required=("canonicalname",), updatable=False),
+         required=("canonicalname",), updatable=False, area="dns"),
     Kind("dns_txt", "dnstxtrec", "domain", ("domain", "String", "ttl", "recordid"),
-         required=("String",), multi=("String",), delete_by=("recordid",), updatable=False),
+         required=("String",), multi=("String",), delete_by=("recordid",), updatable=False, area="dns"),
     Kind("dns_ns", "dnsnsrec", "domain", ("domain", "nameserver", "ttl", "type"),
-         required=("nameserver",), multi=("nameserver",), delete_by=("nameserver",), updatable=False),
+         required=("nameserver",), multi=("nameserver",), delete_by=("nameserver",), updatable=False, area="dns"),
     Kind("dns_soa", "dnssoarec", "domain",
          ("domain", "originserver", "contact", "serial", "refresh", "retry", "expire", "minimum", "ttl"),
-         required=("originserver", "contact")),
+         required=("originserver", "contact"), area="dns"),
 )}
+
+
+def _pol(name: str, resource: str, area: str, *, key: str = "name", extra: tuple[str, ...] = (),
+         required: tuple[str, ...] = ("rule", "action")) -> Kind:
+    """A rule → action policy (the common shape)."""
+    return Kind(name, resource, key, (key, "rule", "action", *extra, "undefaction", "hits", "comment"),
+                required=required, area=area)
+
+
+def _label(name: str, resource: str, area: str, type_attr: str | None) -> Kind:
+    """A policy label; ``type_attr`` names its required type attribute (None: no type)."""
+    fields = ("labelname", *((type_attr,) if type_attr else ()), "numpol", "comment")
+    return Kind(name, resource, "labelname", fields, required=(type_attr,) if type_attr else (), area=area)
+
+
+# Everything else an engineer runs day to day (NITRO attribute names as in the adc-nitro-go structs).
+KINDS.update({k.name: k for k in (
+    # content switching / LB extras
+    _label("cs_policylabel", "cspolicylabel", "cs", "cspolicylabeltype"),
+    Kind("lb_group", "lbgroup", "name",
+         ("name", "persistencetype", "persistencebackup", "backuppersistencetimeout", "persistmask", "cookiename",
+          "cookiedomain", "timeout", "rule", "usevserverpersistency"), area="lb"),
+    # transform
+    Kind("transform_profile", "transformprofile", "name", ("name", "type", "onlytransformabsurlinbody", "comment"),
+         area="transform"),
+    Kind("transform_action", "transformaction", "name",
+         ("name", "profilename", "priority", "state", "requrlfrom", "requrlinto", "resurlfrom", "resurlinto",
+          "cookiedomainfrom", "cookiedomaininto", "comment"),
+         required=("profilename", "priority"), area="transform"),
+    _pol("transform_policy", "transformpolicy", "transform", extra=("profilename", "logaction"),
+         required=("rule", "profilename")),
+    _label("transform_policylabel", "transformpolicylabel", "transform", "policylabeltype"),
+    # integrated caching
+    Kind("cache_contentgroup", "cachecontentgroup", "name",
+         ("name", "type", "relexpiry", "absexpiry", "heurexpiryparam", "maxressize", "memlimit", "hitparams",
+          "invalparams", "hitselector", "invalselector", "prefetch", "cachecontrol", "insertage", "insertvia",
+          "cachenuminmemorycached"), area="cache"),
+    Kind("cache_policy", "cachepolicy", "policyname",
+         ("policyname", "rule", "action", "storeingroup", "invalgroups", "invalobjects", "undefaction", "hits"),
+         required=("rule", "action"), area="cache"),
+    Kind("cache_selector", "cacheselector", "selectorname", ("selectorname", "rule"), required=("rule",),
+         area="cache"),
+    _label("cache_policylabel", "cachepolicylabel", "cache", "evaluates"),
+    # compression
+    Kind("cmp_action", "cmpaction", "name", ("name", "cmptype", "addvaryheader", "varyheadervalue", "deltatype"),
+         required=("cmptype",), area="compression"),
+    Kind("cmp_policy", "cmppolicy", "name", ("name", "rule", "resaction", "hits"), required=("rule", "resaction"),
+         area="compression"),
+    _label("cmp_policylabel", "cmppolicylabel", "compression", "type"),
+    # authentication / authorization / AAA-TM
+    Kind("authentication_vserver", "authenticationvserver", "name",
+         ("name", "servicetype", "ipv46", "port", "authentication", "authenticationdomain", "samesite",
+          "maxloginattempts", "failedlogintimeout", "curstate", "comment"),
+         required=("servicetype",), state_field="curstate", area="aaa"),
+    Kind("authentication_ldap_action", "authenticationldapaction", "name",
+         ("name", "serverip", "servername", "serverport", "sectype", "authtimeout", "ldapbase", "ldapbinddn",
+          "ldaploginname", "searchfilter", "groupattrname", "subattributename", "ssonameattribute",
+          "nestedgroupextraction", "authentication", "requireuser", "passwdchange", "validateservercert"),
+         area="aaa"),
+    Kind("authentication_radius_action", "authenticationradiusaction", "name",
+         ("name", "serverip", "servername", "serverport", "authtimeout", "radnasip", "radnasid", "radvendorid",
+          "radattributetype", "passencoding", "accounting"), area="aaa"),
+    Kind("authentication_saml_action", "authenticationsamlaction", "name",
+         ("name", "samlidpcertname", "samlsigningcertname", "samlredirecturl", "samlissuername", "samluserfield",
+          "samlbinding", "relaystaterule", "signaturealg", "digestmethod", "requestedauthncontext", "logouturl",
+          "metadataurl"), area="aaa"),
+    Kind("authentication_oauth_action", "authenticationoauthaction", "name",
+         ("name", "oauthtype", "authorizationendpoint", "tokenendpoint", "clientid", "issuer", "userinfourl",
+          "certendpoint", "audience", "usernamefield", "graphendpoint", "metadataurl", "tokenendpointauthmethod"),
+         area="aaa"),
+    Kind("authentication_tacacs_action", "authenticationtacacsaction", "name",
+         ("name", "serverip", "serverport", "authtimeout", "authorization", "accounting", "auditfailedcmds"),
+         area="aaa"),
+    Kind("authentication_cert_action", "authenticationcertaction", "name",
+         ("name", "twofactor", "usernamefield", "groupnamefield", "defaultauthenticationgroup"), area="aaa"),
+    Kind("authentication_negotiate_action", "authenticationnegotiateaction", "name",
+         ("name", "domain", "domainuser", "ntlmpath", "keytab", "defaultauthenticationgroup"), area="aaa"),
+    _pol("authentication_policy", "authenticationpolicy", "aaa", extra=("logaction",)),
+    _label("authentication_policylabel", "authenticationpolicylabel", "aaa", None),
+    Kind("authentication_loginschema", "authenticationloginschema", "name",
+         ("name", "authenticationschema", "userexpression", "passwdexpression", "usercredentialindex",
+          "passwordcredentialindex", "authenticationstrength", "ssocredentials"),
+         required=("authenticationschema",), area="aaa"),
+    _pol("authentication_loginschema_policy", "authenticationloginschemapolicy", "aaa"),
+    Kind("authentication_authnprofile", "authenticationauthnprofile", "name",
+         ("name", "authnvsname", "authenticationhost", "authenticationdomain", "authenticationlevel"),
+         required=("authnvsname",), area="aaa"),
+    _pol("authorization_policy", "authorizationpolicy", "aaa"),
+    Kind("tm_session_action", "tmsessionaction", "name",
+         ("name", "sesstimeout", "defaultauthorizationaction", "sso", "ssocredential", "ssodomain",
+          "httponlycookie", "kcdaccount", "persistentcookie", "persistentcookievalidity", "homepage"), area="aaa"),
+    _pol("tm_session_policy", "tmsessionpolicy", "aaa"),
+    Kind("tm_traffic_action", "tmtrafficaction", "name",
+         ("name", "apptimeout", "sso", "formssoaction", "persistentcookie", "initiatelogout", "kcdaccount",
+          "samlssoprofile", "forcedtimeout", "forcedtimeoutval", "userexpression", "passwdexpression"),
+         area="aaa"),
+    _pol("tm_traffic_policy", "tmtrafficpolicy", "aaa"),
+    Kind("aaa_user", "aaauser", "username", ("username", "loggedin"), area="aaa"),
+    Kind("aaa_group", "aaagroup", "groupname", ("groupname", "weight", "loggedin"), area="aaa"),
+    # audit logging
+    Kind("audit_syslog_action", "auditsyslogaction", "name",
+         ("name", "serverip", "serverdomainname", "lbvservername", "serverport", "loglevel", "logfacility",
+          "transport", "tcp", "acl", "timezone", "userdefinedauditlog", "appflowexport", "managementlog",
+          "maxlogdatasizetohold"),
+         required=("loglevel",), one_of=("serverip", "serverdomainname", "lbvservername"), area="logging"),
+    _pol("audit_syslog_policy", "auditsyslogpolicy", "logging"),
+    Kind("audit_nslog_action", "auditnslogaction", "name",
+         ("name", "serverip", "serverdomainname", "serverport", "loglevel", "logfacility", "tcp", "acl", "timezone",
+          "userdefinedauditlog", "appflowexport"),
+         required=("loglevel",), one_of=("serverip", "serverdomainname"), area="logging"),
+    _pol("audit_nslog_policy", "auditnslogpolicy", "logging"),
+    Kind("audit_message_action", "auditmessageaction", "name",
+         ("name", "loglevel", "stringbuilderexpr", "logtonewnslog", "bypasssafetycheck", "hits"),
+         required=("loglevel", "stringbuilderexpr"), area="logging"),
+    # rate limiting
+    Kind("limit_identifier", "nslimitidentifier", "limitidentifier",
+         ("limitidentifier", "threshold", "timeslice", "mode", "limittype", "selectorname", "maxbandwidth",
+          "trapsintimeslice", "hits", "drop"), area="ratelimit"),
+    Kind("limit_selector", "nslimitselector", "selectorname", ("selectorname", "rule"), required=("rule",),
+         area="ratelimit"),
+    Kind("stream_selector", "streamselector", "name", ("name", "rule"), required=("rule",), area="ratelimit"),
+    Kind("stream_identifier", "streamidentifier", "name",
+         ("name", "selectorname", "interval", "samplecount", "sort", "snmptrap", "appflowlog",
+          "maxtransactionthreshold", "mintransactionthreshold", "acceptancethreshold", "breachthreshold"),
+         required=("selectorname",), area="ratelimit"),
+    # AppQoE / spillover
+    Kind("appqoe_action", "appqoeaction", "name",
+         ("name", "priority", "respondwith", "customfile", "altcontentsvcname", "altcontentpath", "polqdepth",
+          "priqdepth", "maxconn", "delay", "dostrigexpression", "dosaction", "tcpprofile"), area="appqoe"),
+    _pol("appqoe_policy", "appqoepolicy", "appqoe"),
+    Kind("spillover_action", "spilloveraction", "name", ("name", "action"), required=("action",),
+         area="spillover"),
+    _pol("spillover_policy", "spilloverpolicy", "spillover"),
+    # profiles
+    Kind("tcp_profile", "nstcpprofile", "name",
+         ("name", "ws", "wsval", "sack", "nagle", "mss", "maxburst", "initialcwnd", "flavor", "ka",
+          "kaconnidletime", "buffersize", "sendbuffsize", "dynamicreceivebuffering", "ecn", "timestamp", "dsack",
+          "frto", "minrto", "syncookie", "mptcp", "rstwindowattenuate", "spoofsyndrop"), area="profiles"),
+    Kind("http_profile", "nshttpprofile", "name",
+         ("name", "dropinvalreqs", "markhttp09inval", "markconnreqinval", "conmultiplex", "maxreusepool",
+          "websocket", "http2", "http2direct", "http2maxconcurrentstreams", "http3", "reqtimeout", "adpttimeout",
+          "persistentetag", "maxheaderlen", "clientiphdrexpr", "dropextradata", "dropextracrlf"), area="profiles"),
+    Kind("net_profile", "netprofile", "name",
+         ("name", "td", "srcip", "srcippersistency", "overridelsn", "mbf", "proxyprotocol",
+          "proxyprotocoltxversion"), area="profiles"),
+    Kind("lb_profile", "lbprofile", "lbprofilename",
+         ("lbprofilename", "dbslb", "processlocal", "httponlycookieflag", "usesecuredpersistencecookie",
+          "useencryptedpersistencecookie", "literaladccookieattribute", "computedadccookieattribute",
+          "lbhashalgorithm", "lbhashfingers"), area="profiles"),
+    # policy extras
+    Kind("policy_httpcallout", "policyhttpcallout", "name",
+         ("name", "ipaddress", "port", "vserver", "returntype", "httpmethod", "hostexpr", "urlstemexpr", "headers",
+          "parameters", "bodyexpr", "fullreqexpr", "scheme", "resultexpr", "cacheforsecs", "hits", "comment"),
+         area="policy"),
+    Kind("policy_urlset", "policyurlset", "name",
+         ("name", "url", "interval", "privateset", "subdomainexactmatch", "delimiter", "rowseparator", "comment"),
+         area="policy"),
+    Kind("policy_map", "policymap", "mappolicyname", ("mappolicyname", "sd", "su", "td", "tu"),
+         required=("sd", "td"), area="policy"),
+    # SSL extras
+    Kind("ssl_cipher_group", "sslcipher", "ciphergroupname", ("ciphergroupname", "description"),
+         updatable=False, area="ssl"),
+    Kind("ssl_crl", "sslcrl", "crlname",
+         ("crlname", "crlpath", "inform", "refresh", "cacert", "method", "server", "url", "port", "interval", "day",
+          "time", "daystoexpiration", "lastupdate", "nextupdate", "issuer"), required=("crlpath",), area="ssl"),
+    Kind("ssl_ocsp_responder", "sslocspresponder", "name",
+         ("name", "url", "cache", "cachetimeout", "batchingdepth", "batchingdelay", "resptimeout", "respondercert",
+          "trustresponder", "producedattimeskew", "signingcert", "usenonce", "insertclientcert", "httpmethod"),
+         required=("url",), area="ssl"),
+    Kind("ssl_cacertgroup", "sslcacertgroup", "cacertgroupname", ("cacertgroupname",), updatable=False,
+         area="ssl"),
+    _label("ssl_policylabel", "sslpolicylabel", "ssl", "type"),
+    # cache redirection
+    Kind("cr_vserver", "crvserver", "name",
+         ("name", "servicetype", "ipv46", "port", "cachetype", "redirect", "onpolicymatch", "precedence", "arp",
+          "td", "curstate", "comment"),
+         required=("servicetype",), state_field="curstate", area="cr"),
+    Kind("cr_policy", "crpolicy", "policyname", ("policyname", "rule", "action", "hits"), required=("rule",),
+         area="cr"),
+    Kind("cr_action", "craction", "name", ("name", "type", "comment"), required=("type",), area="cr"),
+    # content inspection
+    Kind("contentinspection_profile", "contentinspectionprofile", "name",
+         ("name", "type", "ingressinterface", "ingressvlan", "egressinterface", "egressvlan", "iptunnel"),
+         required=("type",), area="contentinspection"),
+    Kind("contentinspection_action", "contentinspectionaction", "name",
+         ("name", "type", "servername", "serverip", "serverport", "icapprofilename", "ifserverdown"),
+         required=("type",), area="contentinspection"),
+    _pol("contentinspection_policy", "contentinspectionpolicy", "contentinspection"),
+    Kind("icap_profile", "nsicapprofile", "name",
+         ("name", "mode", "uri", "hostheader", "useragent", "preview", "previewlength", "queryparams",
+          "connectionkeepalive", "allow204", "inserticapheaders", "inserthttprequest", "reqtimeout",
+          "reqtimeoutaction", "logaction"), required=("uri", "mode"), area="contentinspection"),
+    # AppFlow / analytics
+    Kind("appflow_collector", "appflowcollector", "name", ("name", "ipaddress", "port", "netprofile", "transport"),
+         required=("ipaddress",), area="appflow"),
+    Kind("appflow_action", "appflowaction", "name",
+         ("name", "collectors", "clientsidemeasurements", "pagetracking", "webinsight", "securityinsight",
+          "botinsight", "ciinsight", "videoanalytics", "distributionalgorithm", "metricslog", "transactionlog",
+          "comment"), required=("collectors",), area="appflow"),
+    _pol("appflow_policy", "appflowpolicy", "appflow"),
+    Kind("analytics_profile", "analyticsprofile", "name",
+         ("name", "type", "collectors", "httpclientsidemeasurements", "httppagetracking", "httpurl", "httphost",
+          "httpmethod", "httpuseragent", "integratedcache", "auditlogs", "events", "analyticsauthtoken"),
+         required=("type",), area="appflow"),
+    # network (NETSCALER_ALLOW_SYSTEM for writes)
+    Kind("ns_ip", "nsip", "ipaddress",
+         ("ipaddress", "netmask", "type", "vserver", "mgmtaccess", "gui", "ssh", "snmp", "telnet", "ftp",
+          "restrictaccess", "dynamicrouting", "hostroute", "arp", "icmp", "td", "state", "ownernode", "vrid"),
+         required=("netmask",), state_field="state", area="network"),
+    Kind("ns_ip6", "nsip6", "ipv6address",
+         ("ipv6address", "scope", "type", "vlan", "nd", "icmp", "vserver", "mgmtaccess", "gui", "ssh", "snmp",
+          "restrictaccess", "dynamicrouting", "hostroute", "td", "state"), state_field="state", area="network"),
+    Kind("vlan", "vlan", "id", ("id", "aliasname", "mtu", "sharing", "dynamicrouting", "ipv6dynamicrouting"),
+         area="network"),
+    Kind("route", "route", "network",
+         ("network", "netmask", "gateway", "vlan", "distance", "cost", "weight", "advertise", "protocol", "msr",
+          "monitor", "td", "routetype", "type"),
+         required=("netmask", "gateway"), multi=("netmask", "gateway"), delete_by=("netmask", "gateway"),
+         updatable=False, by_args=True, area="network"),
+    Kind("route6", "route6", "network",
+         ("network", "gateway", "vlan", "distance", "cost", "weight", "advertise", "msr", "monitor", "td", "type"),
+         required=("gateway",), multi=("gateway",), delete_by=("gateway",), updatable=False, by_args=True,
+         area="network"),
+    Kind("interface", "Interface", "id",
+         ("id", "description", "ifalias", "intfstate", "linkstate", "state", "speed", "duplex", "autoneg",
+          "flowctl", "mtu", "tagall", "haheartbeat", "hamonitor", "lacpmode", "lacpkey", "vlan", "mac"),
+         state_field="state", addable=False, deletable=False, area="network"),
+    Kind("channel", "channel", "id",
+         ("id", "ifnum", "state", "mode", "conndistr", "macdistr", "lamac", "speed", "flowctl", "hamonitor",
+          "haheartbeat", "tagall", "trunk", "ifalias", "mtu", "linkredundancy"), state_field="state",
+         area="network"),
+    Kind("ns_acl", "nsacl", "aclname",
+         ("aclname", "aclaction", "srcip", "srcipval", "destip", "destipval", "srcport", "srcportval", "destport",
+          "destportval", "protocol", "priority", "td", "vlan", "interface", "established", "logstate", "ratelimit",
+          "state", "kernelstate", "hits"),
+         required=("aclaction",), state_field="state", area="network"),
+    Kind("ns_pbr", "nspbr", "name",
+         ("name", "action", "srcip", "srcipval", "destip", "destipval", "srcport", "srcportval", "destport",
+          "destportval", "nexthop", "nexthopval", "iptunnel", "protocol", "priority", "vlan", "interface", "msr",
+          "monitor", "td", "state", "kernelstate", "hits"),
+         required=("action",), state_field="state", area="network"),
+    Kind("rnat", "rnat", "name",
+         ("name", "network", "netmask", "aclname", "redirectport", "td", "srcippersistency", "useproxyport",
+          "ownergroup"), area="network"),
+    Kind("traffic_domain", "nstrafficdomain", "td", ("td", "aliasname", "vmac", "state"), area="network"),
+    Kind("ipset", "ipset", "name", ("name", "td"), updatable=False, area="network"),
+    Kind("arp", "arp", "ipaddress", ("ipaddress", "td", "mac", "ifnum", "vlan", "ownernode", "timeout", "state"),
+         required=("mac", "ifnum"), updatable=False, area="network"),
+    Kind("vrid", "vrid", "id",
+         ("id", "priority", "preemption", "sharing", "tracking", "ownernode", "trackifnumpriority",
+          "preemptiondelaytimer", "state"), area="network"),
+    # system (NETSCALER_ALLOW_SYSTEM for writes)
+    Kind("system_user", "systemuser", "username",
+         ("username", "externalauth", "promptstring", "timeout", "logging", "maxsession",
+          "allowedmanagementinterface"), area="system"),
+    Kind("system_group", "systemgroup", "groupname",
+         ("groupname", "promptstring", "timeout", "allowedmanagementinterface"), area="system"),
+    Kind("system_cmdpolicy", "systemcmdpolicy", "policyname", ("policyname", "action", "cmdspec"),
+         required=("action", "cmdspec"), area="system"),
+    Kind("ntp_server", "ntpserver", "serverip",
+         ("serverip", "servername", "minpoll", "maxpoll", "autokey", "key", "preferredntpserver"), area="system"),
+    Kind("snmp_manager", "snmpmanager", "ipaddress", ("ipaddress", "netmask", "domainresolveretry"),
+         area="system"),
+    Kind("snmp_community", "snmpcommunity", "communityname", ("communityname", "permissions"),
+         required=("permissions",), updatable=False, area="system"),
+)})
 
 # Settings clone_app_setup copies from a template (configuration, not identity or runtime state).
 COPY_ATTRS = {
@@ -174,6 +446,7 @@ class Binding:
     shortcut: str = ""  # how a plain string entry reads, for the error messages
     delete_extra: tuple[str, ...] = ()  # more DELETE args, taken from the live row when set (bindpoint …)
     link: bool = False  # not a binding resource: POST <parent>?action=link / unlink (certificate chain)
+    area: str = ""  # feature area; empty = the parent's (a vserver's appfw policies: 'waf' and 'lb')
 
     @property
     def parent_attr(self) -> str:
@@ -183,14 +456,33 @@ class Binding:
 _POLICY_BIND_FIELDS = ("policyname", "priority", "gotopriorityexpression", "bindpoint", "invoke", "labeltype",
                        "labelname")
 _CERT_BIND_FIELDS = ("certkeyname", "snicert", "ca", "crlcheck", "ocspcheck", "skipcaname")
-# Policy features that bind to LB / CS vservers as <vserver>_<feature>policy_binding.
-FEATURES = ("responder", "rewrite", "appfw", "bot", "cache", "cmp", "transform")
+# Policy features that bind to LB / CS vservers as <vserver>_<feature>policy_binding → their area.
+FEATURE_AREAS = {
+    "responder": "responder", "rewrite": "rewrite", "appfw": "waf", "bot": "bot", "cache": "cache",
+    "cmp": "compression", "transform": "transform", "appqoe": "appqoe", "spillover": "spillover",
+    "authorization": "aaa", "tmtraffic": "aaa", "auditsyslog": "logging", "auditnslog": "logging",
+    "contentinspection": "contentinspection", "appflow": "appflow",
+}
+FEATURES = tuple(FEATURE_AREAS)
 
 
-def _policy_binding(name: str, resource: str, parent: str | None, extra: tuple[str, ...]) -> Binding:
-    return Binding(name, resource, parent, ("policyname",), _POLICY_BIND_FIELDS + extra, required=("priority",),
+def _policy_binding(name: str, resource: str, parent: str | None, extra: tuple[str, ...], *, area: str = "",
+                    ident: str = "policyname") -> Binding:
+    fields = _POLICY_BIND_FIELDS if ident == "policyname" else (ident, *_POLICY_BIND_FIELDS[1:])
+    return Binding(name, resource, parent, (ident,), fields + extra, required=("priority",),
                    delete_extra=("bindpoint", "type", "priority"),
-                   shortcut="'<policy>' (needs priority, so pass an object)")
+                   shortcut="'<policy>' (needs priority, so pass an object)", area=area)
+
+
+def _global(name: str, resource: str, area: str, ident: str = "policyname") -> Binding:
+    """A global policy binding (no parent; type = bind point such as REQ_DEFAULT / RES_OVERRIDE)."""
+    return _policy_binding(name, resource, None, ("type",), area=area, ident=ident)
+
+
+def _simple(name: str, resource: str, parent: str, ident: tuple[str, ...], extra: tuple[str, ...] = (), *,
+            required: tuple[str, ...] = ()) -> Binding:
+    """A plain relation: entries identified by ``ident`` (first attribute = the string shortcut)."""
+    return Binding(name, resource, parent, ident, ident + extra, required=required, shortcut=f"'<{ident[0]}>'")
 
 
 BINDINGS: dict[str, Binding] = {b.name: b for b in (
@@ -212,14 +504,14 @@ BINDINGS: dict[str, Binding] = {b.name: b for b in (
     Binding("cs_vserver_default", "csvserver_lbvserver_binding", "cs_vserver", ("lbvserver",),
             ("lbvserver",), single=True, shortcut="'<lb vserver>'"),
     # policies per feature on LB / CS vservers, analytics profiles
-    *(_policy_binding(f"lb_vserver_{f}_policy", f"lbvserver_{f}policy_binding", "lb_vserver", ("hits",))
-      for f in FEATURES),
-    *(_policy_binding(f"cs_vserver_{f}_policy", f"csvserver_{f}policy_binding", "cs_vserver", ("hits",))
-      for f in FEATURES),
+    *(_policy_binding(f"lb_vserver_{f}_policy", f"lbvserver_{f}policy_binding", "lb_vserver", ("hits",),
+                      area=a) for f, a in FEATURE_AREAS.items()),
+    *(_policy_binding(f"cs_vserver_{f}_policy", f"csvserver_{f}policy_binding", "cs_vserver", ("hits",),
+                      area=a) for f, a in FEATURE_AREAS.items()),
     Binding("lb_vserver_analytics_profile", "lbvserver_analyticsprofile_binding", "lb_vserver",
-            ("analyticsprofile",), ("analyticsprofile",), shortcut="'<analytics profile>'"),
+            ("analyticsprofile",), ("analyticsprofile",), shortcut="'<analytics profile>'", area="appflow"),
     Binding("cs_vserver_analytics_profile", "csvserver_analyticsprofile_binding", "cs_vserver",
-            ("analyticsprofile",), ("analyticsprofile",), shortcut="'<analytics profile>'"),
+            ("analyticsprofile",), ("analyticsprofile",), shortcut="'<analytics profile>'", area="appflow"),
     # SSL
     # snicert is part of the identity: one certificate may be bound both as default and as SNI certificate
     Binding("ssl_vserver_certkey", "sslvserver_sslcertkey_binding", "ssl_vserver", ("certkeyname", "snicert"),
@@ -235,8 +527,8 @@ BINDINGS: dict[str, Binding] = {b.name: b for b in (
     Binding("ssl_certkey_link", "sslcertkey", "ssl_certkey", ("linkcertkeyname",), ("linkcertkeyname",),
             single=True, link=True, shortcut="'<CA certkey>'"),
     # global bindings and policy labels
-    _policy_binding("rewrite_global_policy", "rewriteglobal_rewritepolicy_binding", None, ("type",)),
-    _policy_binding("responder_global_policy", "responderglobal_responderpolicy_binding", None, ("type",)),
+    _global("rewrite_global_policy", "rewriteglobal_rewritepolicy_binding", "rewrite"),
+    _global("responder_global_policy", "responderglobal_responderpolicy_binding", "responder"),
     _policy_binding("rewrite_policylabel_policy", "rewritepolicylabel_rewritepolicy_binding",
                     "rewrite_policylabel", ()),
     _policy_binding("responder_policylabel_policy", "responderpolicylabel_responderpolicy_binding",
@@ -254,27 +546,115 @@ BINDINGS: dict[str, Binding] = {b.name: b for b in (
     Binding("gslb_vserver_domain", "gslbvserver_domain_binding", "gslb_vserver", ("domainname",),
             ("domainname", "ttl", "backupip", "cookiedomain", "cookietimeout", "sitedomainttl"),
             shortcut="'<domain>'"),
+    # --- added in 1.5.0 ---
+    # CS / LB extras
+    Binding("cs_policylabel_policy", "cspolicylabel_cspolicy_binding", "cs_policylabel", ("policyname",),
+            ("policyname", "priority", "targetvserver", "gotopriorityexpression", "invoke", "labeltype",
+             "labelname"), required=("priority",), delete_extra=("priority",),
+            shortcut="'<policy>' (needs priority, so pass an object)"),
+    _simple("lb_group_vserver", "lbgroup_lbvserver_binding", "lb_group", ("vservername",)),
+    Binding("cr_vserver_default", "crvserver_lbvserver_binding", "cr_vserver", ("lbvserver",), ("lbvserver",),
+            single=True, shortcut="'<lb vserver>'"),
+    # global policy bindings
+    _global("transform_global_policy", "transformglobal_transformpolicy_binding", "transform"),
+    _global("cache_global_policy", "cacheglobal_cachepolicy_binding", "cache", ident="policy"),
+    _global("cmp_global_policy", "cmpglobal_cmppolicy_binding", "compression"),
+    _global("audit_syslog_global_policy", "auditsyslogglobal_auditsyslogpolicy_binding", "logging"),
+    _global("audit_nslog_global_policy", "auditnslogglobal_auditnslogpolicy_binding", "logging"),
+    _global("ssl_global_policy", "sslglobal_sslpolicy_binding", "ssl"),
+    _global("appflow_global_policy", "appflowglobal_appflowpolicy_binding", "appflow"),
+    _global("contentinspection_global_policy", "contentinspectionglobal_contentinspectionpolicy_binding",
+            "contentinspection"),
+    _global("tm_global_session_policy", "tmglobal_tmsessionpolicy_binding", "aaa"),
+    _global("appqoe_global_policy", "appqoeglobal_appqoepolicy_binding", "appqoe"),
+    # policy labels
+    _policy_binding("transform_policylabel_policy", "transformpolicylabel_transformpolicy_binding",
+                    "transform_policylabel", ()),
+    _policy_binding("cache_policylabel_policy", "cachepolicylabel_cachepolicy_binding", "cache_policylabel", ()),
+    _policy_binding("cmp_policylabel_policy", "cmppolicylabel_cmppolicy_binding", "cmp_policylabel", ()),
+    _policy_binding("ssl_policylabel_policy", "sslpolicylabel_sslpolicy_binding", "ssl_policylabel", ()),
+    _policy_binding("authentication_policylabel_policy", "authenticationpolicylabel_authenticationpolicy_binding",
+                    "authentication_policylabel", ("nextfactor",)),
+    # authentication vserver (binds with 'policy', not 'policyname')
+    _policy_binding("authentication_vserver_policy", "authenticationvserver_authenticationpolicy_binding",
+                    "authentication_vserver", ("nextfactor", "secondary", "groupextraction"), ident="policy"),
+    _policy_binding("authentication_vserver_loginschema_policy",
+                    "authenticationvserver_authenticationloginschemapolicy_binding", "authentication_vserver", (),
+                    ident="policy"),
+    _policy_binding("authentication_vserver_session_policy", "authenticationvserver_tmsessionpolicy_binding",
+                    "authentication_vserver", (), ident="policy"),
+    _simple("aaa_group_user", "aaagroup_aaauser_binding", "aaa_group", ("username",)),
+    _policy_binding("aaa_user_authorization_policy", "aaauser_authorizationpolicy_binding", "aaa_user", (),
+                    ident="policy"),
+    _policy_binding("aaa_group_authorization_policy", "aaagroup_authorizationpolicy_binding", "aaa_group", (),
+                    ident="policy"),
+    _policy_binding("aaa_user_session_policy", "aaauser_tmsessionpolicy_binding", "aaa_user", (), ident="policy"),
+    _policy_binding("aaa_group_session_policy", "aaagroup_tmsessionpolicy_binding", "aaa_group", (),
+                    ident="policy"),
+    # SSL extras
+    _simple("ssl_cipher_group_cipher", "sslcipher_sslciphersuite_binding", "ssl_cipher_group", ("ciphername",),
+            ("cipherpriority", "description")),
+    _simple("ssl_vserver_cipher", "sslvserver_sslcipher_binding", "ssl_vserver", ("ciphername",)),
+    _simple("ssl_vserver_ecccurve", "sslvserver_ecccurve_binding", "ssl_vserver", ("ecccurvename",)),
+    _simple("ssl_profile_ecccurve", "sslprofile_ecccurve_binding", "ssl_profile", ("ecccurvename",)),
+    _simple("ssl_cacertgroup_certkey", "sslcacertgroup_sslcertkey_binding", "ssl_cacertgroup", ("certkeyname",),
+            ("crlcheck", "ocspcheck")),
+    _simple("ssl_certkey_ocsp_responder", "sslcertkey_sslocspresponder_binding", "ssl_certkey",
+            ("ocspresponder",), ("priority",)),
+    # cache redirection
+    Binding("cr_vserver_policy", "crvserver_crpolicy_binding", "cr_vserver", ("policyname",),
+            ("policyname", "priority", "targetvserver", "hits"), shortcut="'<cr policy>'"),
+    # network (NETSCALER_ALLOW_SYSTEM)
+    _simple("vlan_interface", "vlan_interface_binding", "vlan", ("ifnum",), ("tagged",)),
+    _simple("vlan_ip", "vlan_nsip_binding", "vlan", ("ipaddress",), ("netmask", "td"), required=("netmask",)),
+    _simple("vlan_ip6", "vlan_nsip6_binding", "vlan", ("ipaddress",), ("td",)),
+    _simple("channel_interface", "channel_interface_binding", "channel", ("ifnum",)),
+    _simple("rnat_ip", "rnat_nsip_binding", "rnat", ("natip",)),
+    _simple("traffic_domain_vlan", "nstrafficdomain_vlan_binding", "traffic_domain", ("vlan",)),
+    _simple("ipset_ip", "ipset_nsip_binding", "ipset", ("ipaddress",)),
+    _simple("ipset_ip6", "ipset_nsip6_binding", "ipset", ("ipaddress",)),
+    _simple("vrid_interface", "vrid_interface_binding", "vrid", ("ifnum",)),
+    # system (NETSCALER_ALLOW_SYSTEM)
+    Binding("system_user_cmdpolicy", "systemuser_systemcmdpolicy_binding", "system_user", ("policyname",),
+            ("policyname", "priority"), required=("priority",), shortcut="{'policyname': ..., 'priority': ...}"),
+    Binding("system_group_cmdpolicy", "systemgroup_systemcmdpolicy_binding", "system_group", ("policyname",),
+            ("policyname", "priority"), required=("priority",), shortcut="{'policyname': ..., 'priority': ...}"),
+    _simple("system_group_user", "systemgroup_systemuser_binding", "system_group", ("username",)),
 )}
 BINDING_BY_RESOURCE = {b.resource: b for b in BINDINGS.values() if not b.link}
+
+
+def binding_areas(b: Binding) -> tuple[str, ...]:
+    """Every area a binding belongs to: its own and its parent's (both must be on)."""
+    return tuple(a for a in (b.area, KINDS[b.parent].area if b.parent else "") if a)
 
 # Row attributes that are internal bookkeeping, not configuration.
 NOISE = frozenset({"stateflag", "__count", "_nextgenapiresource", "vserverid", "hashid", "serverid", "customserverid"})
 
 
 def kind(name: str, *, stateful: bool = False, operation: str | None = None) -> Kind:
-    k = KINDS.get((name or "").strip().lower())
+    raw = (name or "").strip().lower()
+    k = KINDS.get(raw)
+    if k is not None and not areas.enabled(k.area):
+        raise ValueError(f"kind {raw!r} belongs to area '{k.area}', which is switched off on this server "
+                         "(NETSCALER_DISABLED_AREAS / NETSCALER_AREAS).")
     ok = k is not None and (not stateful or k.state_field) and (operation is None or k.can(operation))
     if not ok:
-        valid = [n for n, v in KINDS.items()
-                 if (v.state_field or not stateful) and (operation is None or v.can(operation))]
-        raise ValueError(f"kind must be one of {valid}; got {name!r}.")
+        valid = [n for n, v in KINDS.items() if areas.enabled(v.area)
+                 and (v.state_field or not stateful) and (operation is None or v.can(operation))]
+        raise ValueError(f"kind must be one of {valid} (list_kinds describes them); got {name!r}.")
     return k
 
 
 def binding(name: str) -> Binding:
-    b = BINDINGS.get((name or "").strip().lower())
+    raw = (name or "").strip().lower()
+    b = BINDINGS.get(raw)
+    if b is not None and not areas.enabled(*binding_areas(b)):
+        raise ValueError(f"binding {raw!r} belongs to area(s) {', '.join(binding_areas(b))}, switched off on "
+                         "this server (NETSCALER_DISABLED_AREAS / NETSCALER_AREAS).")
     if b is None:
-        raise ValueError(f"binding must be one of {list(BINDINGS)}; got {name!r}.")
+        valid = [n for n, v in BINDINGS.items() if areas.enabled(*binding_areas(v))]
+        raise ValueError(f"binding must be one of {valid} (list_kinds describes them); got {name!r}.")
     return b
 
 

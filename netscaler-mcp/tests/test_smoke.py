@@ -324,6 +324,8 @@ WRITE_TOOLS = {
     "update_signatures", "set_signature_rules", "set_signature_auto_update", "set_waf_rule_state", "apply_batch",
     "add_object", "update_object", "set_object_state", "change_bindings", "delete_object",
     "upload_ssl_file", "sync_gslb_config", "clone_app_setup",
+    "set_features", "create_ssl_key", "clear_persistence_sessions", "packet_trace", "clear_stats",
+    "kill_aaa_sessions", "flush_cache", "ha_failover", "ha_sync", "nitro_apply",
 }
 
 

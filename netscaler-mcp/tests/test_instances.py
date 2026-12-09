@@ -84,7 +84,7 @@ def test_every_appliance_tool_takes_an_instance():
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
     for name, tool in tools.items():
         props = tool.input_schema["properties"]
-        if name in ("list_instances", "compare_instances"):
+        if name in ("list_instances", "compare_instances", "list_kinds"):
             assert "instance" not in props
             continue
         assert "instance" in props, f"{name} missing instance"

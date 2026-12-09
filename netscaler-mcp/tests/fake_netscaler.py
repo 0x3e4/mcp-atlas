@@ -14,6 +14,8 @@ from urllib.parse import unquote
 
 import httpx
 
+from netscaler_mcp import lb as _lb
+
 STATIC = r"^https?://[^/]+/static/.*$"
 TEST_HOST = "app.test.corp"
 
@@ -120,6 +122,32 @@ LB_STATE = {
     "server": ("state", "ENABLED", "DISABLED"), "gslbvserver": ("curstate", "UP", "OUT OF SERVICE"),
 }
 LB_NOT_SETTABLE = {"servicetype"}
+
+# Every other kind / binding of the generic tools behaves like the hand-modelled ones above.
+for _k in _lb.KINDS.values():
+    LB_OBJECTS.setdefault(_k.resource, _k.key)
+    if _k.state_field and _k.resource not in LB_STATE:
+        LB_STATE[_k.resource] = (_k.state_field, "ENABLED", "DISABLED")
+LB_MULTI.setdefault("route", "gateway")
+LB_MULTI.setdefault("route6", "gateway")
+for _b in _lb.BINDINGS.values():
+    if not _b.link and _b.resource not in LB_BINDINGS:
+        _parent = _lb.KINDS[_b.parent] if _b.parent else None
+        LB_BINDINGS[_b.resource] = (_parent.resource if _parent else None, _parent.key if _parent else None,
+                                    _b.identity)
+
+RUNNING_CONFIG = """# Last modified by `save config`
+add lb vserver vs_web HTTP 10.0.0.20 80 -lbMethod ROUNDROBIN
+add authentication ldapAction ldap_corp -serverIP 10.0.0.70 -ldapBindDnPassword 0123abcd -encrypted
+add rewrite policy rw_404 "HTTP.RES.STATUS.EQ(404)" rwa_404
+add transform profile tf_app
+"""
+SAVED_CONFIG = """# Last modified by `save config`
+add lb vserver vs_web HTTP 10.0.0.20 80 -lbMethod ROUNDROBIN
+add authentication ldapAction ldap_corp -serverIP 10.0.0.70 -ldapBindDnPassword 0123abcd -encrypted
+add rewrite policy rw_404 "HTTP.RES.STATUS.EQ(404)" rwa_404
+add lb vserver vs_old HTTP 10.0.0.29 80
+"""
 
 
 def as_arg(value: Any) -> str:
@@ -288,6 +316,22 @@ class FakeNetScaler:
                 {"hostname": "app.example.com", "ipaddress": "10.0.0.51", "ttl": 300}]},
             "dnsaaaarec": {}, "dnscnamerec": {}, "dnstxtrec": {}, "dnsnsrec": {}, "dnssoarec": {},
         })
+        for resource in LB_OBJECTS:
+            self.lb.setdefault(resource, {})
+        self.lb["route"]["10.9.0.0"] = [{"network": "10.9.0.0", "netmask": "255.255.0.0", "gateway": "10.0.0.1"}]
+        self.lb["nsip"]["10.0.0.5"] = {"ipaddress": "10.0.0.5", "netmask": "255.255.255.0", "type": "SNIP",
+                                       "state": "ENABLED"}
+        self.features = {"feature": ["LB", "CS", "SSL", "REWRITE"], "mode": ["USNIP", "L3"]}
+        self.sessions = {
+            "lbpersistentsessions": [{"vservername": "vs_web", "typestring": "SOURCEIP", "srcip": "10.1.1.1",
+                                      "destip": "10.0.0.31", "destport": 80, "timeout": 120}],
+            "aaasession": [{"username": "alice", "groupname": "staff", "publicip": "203.0.113.7",
+                            "intranetip": "10.200.0.4"}],
+            "nsconnectiontable": [{"sourceip": "10.1.1.1", "sourceport": 50000, "destip": "10.0.0.20",
+                                   "destport": 80, "svctype": "HTTP", "state": "ESTABLISHED", "idletime": 3,
+                                   "linksourceip": "10.0.0.5", "linkdestip": "10.0.0.31"}],
+        }
+        self.trace = {"state": "STOPPED", "scope": "LOCAL", "tracelocation": "/var/nstrace"}
         self.files: dict[str, bytes] = {}
         self.actions: list[tuple[str, str, dict[str, Any]]] = []
         self.lb_stats = {
@@ -417,7 +461,60 @@ class FakeNetScaler:
         if method != "GET":
             self.writes.append((method, resource, name, args, body))
         if resource == "nsconfig":
+            if method == "GET":
+                return reply(nsconfig={"configchanged": "YES", "lastconfigchangedtime": "Tue Dec  8 10:00:00 2026",
+                                       "lastconfigsavetime": "Mon Dec  7 09:00:00 2026"})
             self.saved = params.get("action") == "save"
+            return reply()
+        if resource in ("nsrunningconfig", "nssavedconfig"):
+            if resource == "nsrunningconfig":
+                return reply(nsrunningconfig={"response": RUNNING_CONFIG})
+            return reply(nssavedconfig={"textblob": SAVED_CONFIG})
+        if resource in ("nsfeature", "nsmode"):
+            kind = resource.removeprefix("ns")
+            if method == "GET":
+                return reply(**{resource: {kind: list(self.features[kind])}})
+            names = body[resource][kind]
+            self.actions.append((resource, params.get("action"), body[resource]))
+            if params.get("action") == "enable":
+                self.features[kind] = sorted(set(self.features[kind]) | set(names))
+            else:
+                self.features[kind] = [n for n in self.features[kind] if n not in names]
+            return reply()
+        if resource in self.sessions:
+            if method == "GET":
+                rows = [r for r in self.sessions[resource]
+                        if all(str(r.get({"vserver": "vservername", "iip": "intranetip"}.get(k, k))) == v
+                               for k, v in args.items() if k not in ("link", "filterexpression"))]
+                return reply(**({resource: rows} if rows else {}))
+            self.actions.append((resource, params.get("action"), body.get(resource) or {}))
+            self.sessions[resource] = []
+            return reply()
+        if resource == "nstrace":
+            if method == "GET":
+                return reply(nstrace=self.trace)
+            self.actions.append(("nstrace", params.get("action"), body.get("nstrace") or {}))
+            self.trace["state"] = "RUNNING" if params.get("action") == "start" else "STOPPED"
+            return reply()
+        if resource in ("ping", "traceroute"):
+            self.actions.append((resource, "POST", body[resource]))
+            return reply(**{resource: [{"response": f"{resource} to {body[resource].get('hostName') or body[resource].get('host')}: ok"}]})
+        if resource == "hanode":
+            return reply(hanode=[{"id": 0, "name": "node-a", "ipaddress": "10.0.0.2", "state": "Primary",
+                                  "hastatus": "UP", "hasync": "SUCCESS"},
+                                 {"id": 1, "name": "node-b", "ipaddress": "10.0.0.3", "state": "Secondary",
+                                  "hastatus": "UP"}])
+        if resource in ("sslrsakey", "sslecdsakey", "sslcertreq"):
+            obj = body[resource]
+            self.actions.append((resource, params.get("action"), obj))
+            target = obj.get("reqfile") or obj["keyfile"]
+            content = b"-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n" \
+                if resource == "sslcertreq" else b"PRIVATE KEY"
+            self.files[target.rsplit("/", 1)[-1]] = content
+            return reply()
+        if resource in ("hafailover", "hasync", "nsstats") or (
+                resource in LB_OBJECTS and params.get("action") in ("flush", "apply", "kill", "rename")):
+            self.actions.append((resource, params.get("action"), body.get(resource) or {}))
             return reply()
         if resource == "systemfile":
             return self._file_api(method, args, body.get("systemfile") or {})
@@ -682,7 +779,9 @@ class FakeNetScaler:
         store, key, value = self.lb[resource], LB_OBJECTS[resource], LB_MULTI[resource]
         if method == "GET":
             if name is None:
-                return reply(**{resource: [r for rows in store.values() for r in rows]})
+                rows = [r for rows in store.values() for r in rows
+                        if all(as_arg(r.get(k, "")) == v for k, v in args.items())]
+                return reply(**({resource: rows} if rows else {}))
             return reply(**{resource: store[name]}) if store.get(name) else reply(404, 258, "No such resource")
         if method == "POST":
             rows = store.setdefault(obj[key], [])
@@ -692,7 +791,8 @@ class FakeNetScaler:
                 return reply(409, 273, "Resource already exists")
             rows.append(dict(obj))
             return reply(201)
-        rows = store.get(name or "", [])
+        name = name or args.get(key, "")
+        rows = store.get(name, [])
         keep = [r for r in rows if not all(as_arg(r.get(k, "")) == v for k, v in args.items())] if args else []
         if len(keep) == len(rows):
             return reply(404, 258, "No such resource")

@@ -8,7 +8,11 @@ balancing, content switching and SSL**: vservers, services, service groups, serv
 actions, monitors, certificates (incl. upload to `/nsconfig/ssl`), SSL profiles and SNI, rewrite /
 responder policies, pattern sets, GSLB and DNS records, and how they are bound together; clone an existing
 app for a new hostname, run one change set on several appliances with one confirmation, and diagnose a
-CS → LB → backend path. Roll out the **Web App
+CS → LB → backend path. Beyond that, the same generic tools cover transform, caching, compression,
+authentication / AAA, audit logging, rate limiting, profiles, network and system objects (`list_kinds`),
+`nitro_apply` writes any other NITRO resource, and operations tools handle features, unsaved changes,
+keys and CSRs, ping / traceroute, connections, persistence, packet traces, AAA sessions, cache flushes and
+HA failover. Areas you don't use (e.g. Gateway / VPN, HA) can be switched off entirely. Roll out the **Web App
 Firewall**: learned rules, the URL inventory, easy global rules, export/import between environments and
 hostname switching. **Bot management** gets the same treatment — allow/deny lists, rate limiting, TPS,
 CAPTCHA and IP reputation — and for both features: are the signatures current, which policy actually
@@ -73,6 +77,18 @@ change, enable/disable, bind and delete all of them.
 | Policy data | `policy_patset`, `policy_dataset`, `policy_stringmap`, `policy_expression` | |
 | GSLB | `gslb_vserver`, `gslb_service`, `gslb_site` | Reading GSLB also works through the list tools above. |
 | DNS records | `dns_a`, `dns_aaaa`, `dns_cname`, `dns_txt`, `dns_ns`, `dns_soa` | Several records may share a name; they are told apart by their value. |
+| CS / LB extras | `cs_policylabel`, `lb_group`, `lb_profile` | |
+| Transform / caching / compression | `transform_profile`, `transform_action`, `transform_policy`, `transform_policylabel`, `cache_contentgroup`, `cache_policy`, `cache_selector`, `cache_policylabel`, `cmp_action`, `cmp_policy`, `cmp_policylabel` | |
+| Authentication / AAA | `authentication_vserver`, `authentication_{ldap,radius,saml,oauth,tacacs,cert,negotiate}_action`, `authentication_policy`, `authentication_policylabel`, `authentication_loginschema`, `authentication_loginschema_policy`, `authentication_authnprofile`, `authorization_policy`, `tm_session_action` / `_policy`, `tm_traffic_action` / `_policy`, `aaa_user`, `aaa_group` | Bind keys, client secrets and passwords are masked. |
+| Logging / rate limiting | `audit_syslog_action` / `_policy`, `audit_nslog_action` / `_policy`, `audit_message_action`, `limit_identifier`, `limit_selector`, `stream_selector`, `stream_identifier` | |
+| AppQoE / spillover / profiles | `appqoe_action` / `_policy`, `spillover_action` / `_policy`, `tcp_profile`, `http_profile`, `net_profile` | |
+| Policy / SSL extras | `policy_httpcallout`, `policy_urlset`, `policy_map`, `ssl_cipher_group`, `ssl_crl`, `ssl_ocsp_responder`, `ssl_cacertgroup`, `ssl_policylabel` | |
+| CR / content inspection / AppFlow | `cr_vserver`, `cr_policy`, `cr_action`, `contentinspection_profile` / `_action` / `_policy`, `icap_profile`, `appflow_collector` / `_action` / `_policy`, `analytics_profile` | |
+| Network (`NETSCALER_ALLOW_SYSTEM`) | `ns_ip`, `ns_ip6`, `vlan`, `route`, `route6`, `interface` (update / enable / disable only), `channel`, `ns_acl`, `ns_pbr`, `rnat`, `traffic_domain`, `ipset`, `arp`, `vrid` | Routes are told apart by netmask + gateway. ACL and PBR changes take effect after `nitro_apply(operation='action', resourcetype='nsacls', action='apply')` (or `nspbrs`). |
+| System (`NETSCALER_ALLOW_SYSTEM`) | `system_user`, `system_group`, `system_cmdpolicy`, `ntp_server`, `snmp_manager`, `snmp_community` | |
+
+`list_kinds()` shows every kind and binding by area; `list_kinds(area='aaa')` adds resource, key,
+required attributes and fields for one area.
 
 Reads (always available):
 
@@ -96,6 +112,45 @@ Writes (opt-in, see [Write tools](#write-tools-optional)):
 | `upload_ssl_file(filename, text? \| content_base64? \| file?, overwrite?, dry_run)` | Upload a certificate / key / chain to **`/nsconfig/ssl` only** (no other path is possible). The preview shows size, SHA-256 and what the file contains, never the content. An identical file is skipped; a different one needs `overwrite=true`. `file=` reads from the mounted files directory (`NETSCALER_EXPORT_DIR`) so private keys never pass through the conversation. |
 | `sync_gslb_config(force_site?, save_on_sites?, dry_run)` | `sync gslb config` to the other sites; the preview lists local and target sites. |
 | `clone_app_setup(template_lb_vserver, template_hostname, new_hostname, backends, …, instances?, save?, dry_run)` | A new app from an existing one: servers, service group with its settings, monitors and SSL profile, LB vserver with its settings and every policy / analytics binding, CS action + policy for the new hostname at the next free priority, the SNI certificate. Names and the CS rule are the template's with the hostname swapped (`name_part` / `new_name_part` when the names use another part). One preview, one confirmation, optionally on several instances. |
+
+### Operations
+
+| Tool | What it does |
+|---|---|
+| `list_features()` / `set_features(kind, enable?, disable?, dry_run)` | Which features (LB, CS, REWRITE, AppFw …) and modes (USNIP, L3 …) are on; switch them (`NETSCALER_ALLOW_SYSTEM`). |
+| `search_running_config(contains? \| regex?, limit?)` | Every running-config line that mentions an object, across all features. Secret option values are masked. |
+| `unsaved_changes(limit?)` | `configchanged` plus the lines that differ between the running and the saved configuration. |
+| `create_ssl_key(name, common_name, country, state, organization, san?, …, dry_run)` | RSA / ECDSA key and CSR on the appliance (`/nsconfig/ssl`), returns the CSR; the key never leaves the box, existing files are never overwritten. |
+| `ping(host, …)` / `traceroute(host, …)` | From the appliance's point of view (optionally from a SNIP / traffic domain). |
+| `list_connections(filter_expression?, limit?)` | The connection table with the linked server-side connection. |
+| `list_persistence_sessions(vserver?)` / `clear_persistence_sessions(vserver?, persistence_parameter?, dry_run)` | Persistence entries; clear them after draining a server. |
+| `packet_trace(action, filter?, seconds?, size?, dry_run)` | nstrace status / start / stop (`NETSCALER_ALLOW_SYSTEM`; SSL keys are never captured). |
+| `clear_stats(level?, dry_run)` | Reset counters. |
+| `list_aaa_sessions(…)` / `kill_aaa_sessions(…, dry_run)` | AAA sessions; end them for a user, group, IP or everyone. |
+| `flush_cache(content_group, host?, query?, selector_value?, dry_run)` | Flush integrated-cache objects. |
+| `ha_failover(force?, dry_run)` / `ha_sync(force?, save?, dry_run)` | Fail over (always confirmed) or force a sync (`NETSCALER_ALLOW_SYSTEM`). |
+
+### Any other resource: `nitro_apply`
+
+`nitro_apply(operation, resourcetype, attributes?, name?, args?, unset?, action?, dry_run)` writes what the
+tables don't model — Gateway / VPN, parameters (`lbparameter`, `nshttpparam` …), ACL apply, SNMP traps:
+`add` (POST), `set` (PUT), `unset`, `bind` / `unbind` (on `*_binding` resources), `rm` and `action`
+(`?action=<name>`). The preview shows the exact request and, with `name`, the current object with
+before/after per attribute. `rm` needs `NETSCALER_ALLOW_DELETE` and always asks for confirmation; network,
+system and ha resources need `NETSCALER_ALLOW_SYSTEM`. It never writes install / upgrade, reboot /
+shutdown, `ns config` (use `save_config`), licences, system files, backups, cluster, FIPS or partitions:
+patching and box lifecycle stay with the GUI / CLI.
+
+### Switching areas off
+
+`NETSCALER_DISABLED_AREAS=vpn,ha` (or the allow-list `NETSCALER_AREAS=lb,cs,ssl`) switches whole feature
+areas off: their tools are not registered (e.g. `ha` removes `ha_status`, `ha_failover`, `ha_sync`), their
+kinds and bindings are refused by the generic tools, and `nitro_get` / `nitro_apply` refuse their resources
+(`vpn` covers `vpn*`, ICA and RDP resources). Areas: `lb`, `cs`, `ssl`, `rewrite`, `responder`, `policy`,
+`gslb`, `dns`, `waf`, `bot`, `transform`, `cache`, `compression`, `aaa`, `logging`, `ratelimit`, `appqoe`,
+`spillover`, `profiles`, `cr`, `contentinspection`, `appflow`, `diagnostics`, `network`, `system`, `ha`,
+`vpn`, `other`; `core` (system info, generic reads, `save_config`, `apply_batch`, `nitro_get`) is always
+on. The switch is per server, not per instance. For single tools use `MCP_DISABLED_TOOLS`.
 
 A whole setup — certificate files → certkey → server → service group + members → LB vserver + policies →
 CS action + policy → SNI certificate — goes into one `apply_batch` with one confirmation. With
@@ -196,7 +251,8 @@ cp .env.example netscaler.env
   slots are scarce or the appliance sits behind a non-sticky load balancer.
 - **Writes / deletes / files** — `NETSCALER_ALLOW_WRITE=true` enables the write tools (each still
   asks for confirmation unless `NETSCALER_CONFIRM_WRITE=false`); `NETSCALER_ALLOW_DELETE=true` also
-  enables `delete_object`, which always asks for confirmation;
+  enables `delete_object`, which always asks for confirmation; `NETSCALER_ALLOW_SYSTEM=true` also
+  enables box-level writes (network, system users, features / modes, HA, packet traces);
   `NETSCALER_EXPORT_DIR` lets export/import use files. See
   [Write tools](#write-tools-optional).
 
@@ -444,6 +500,11 @@ The load balancing / content switching tools, the WAF and Bot rollout tools, `up
    questions keep using the read-only account.
 3. Deletes are off even with writes on. Set `NETSCALER_ALLOW_DELETE=true` as well to enable
    `delete_object`. Every delete asks for your confirmation, whatever `NETSCALER_CONFIRM_WRITE` says.
+4. Box-level writes are off too: `NETSCALER_ALLOW_SYSTEM=true` enables network / system objects,
+   `set_features`, `packet_trace`, `ha_failover` and `ha_sync`. The command policies above don't cover the
+   1.5.0 kinds or `nitro_apply`; bind a policy that allows exactly the areas you use (e.g.
+   `(add|set|unset|bind|unbind|rm)\s+(transform|cache|cmp|audit)\s+…`), or a broader one on a separate,
+   tightly scoped account.
 
 ### Confirmation before every write
 
@@ -626,9 +687,10 @@ Credentials can come from files (Docker / Kubernetes secrets) instead of the env
   and `save ns config`. Reads are always available. The write tools refuse unless
   `NETSCALER_ALLOW_WRITE=true` and the account's command policy allows the change, and (unless
   `NETSCALER_CONFIRM_WRITE=false`) only apply with the confirm code from a preview you approved.
-  **Deletes** (`delete_object`, traffic-management objects only) additionally need `NETSCALER_ALLOW_DELETE=true`
-  and always need a confirmation. No tool deletes a WAF / Bot profile or policy or binds a policy to a
-  vserver.
+  **Deletes** (`delete_object`, `nitro_apply` with `rm`) additionally need `NETSCALER_ALLOW_DELETE=true`
+  and always need a confirmation; box-level writes (network, system, ha, packet traces) need
+  `NETSCALER_ALLOW_SYSTEM=true`. No tool patches or reboots the appliance, touches licences or files outside
+  `/nsconfig/ssl`, or clears the configuration.
 - **Feature-gated resources** (GSLB, AppFW) return a clean "feature not enabled" error when the
   feature is off on the appliance.
 - The whole-config resources `nsrunningconfig` / `nssavedconfig` are reachable via `nitro_get` but

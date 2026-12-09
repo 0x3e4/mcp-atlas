@@ -27,10 +27,12 @@ import functools
 import hashlib
 import hmac
 import inspect
+import ipaddress
 import json
 import re
 import secrets
 import sys
+from collections import Counter
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -40,7 +42,7 @@ from urllib.parse import quote
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field, validate_call
 
-from . import __version__, bot, lb, waf
+from . import __version__, areas, bot, lb, waf
 from ._atlas_guard import harden, run_http
 from .client import NitroClient, NitroError
 from .config import DEFAULT_INSTANCE, ConfigError, load_instances
@@ -55,7 +57,9 @@ mcp = MCPServer(
         "confirm=<code>. When the user wants more than one change, put them all into one apply_batch call "
         "(optionally save=true) so they get one overview and one confirmation. Several NetScaler appliances may be configured (list_instances): every tool takes "
         "instance=<name>; read tools also accept instance='all' to run on each one, and compare_instances "
-        "diffs configuration (e.g. GSLB) between them. Writes go to one named instance at a time."
+        "diffs configuration (e.g. GSLB) between them. Writes go to one named instance at a time. "
+        "get_object / list_objects / add_object / update_object / change_bindings / delete_object cover every "
+        "object type list_kinds names; nitro_apply reaches any other NITRO config resource."
     ),
     version=__version__,
 )
@@ -133,6 +137,10 @@ def _tool(fn: Any) -> Any:
     """
     sig = inspect.signature(fn, eval_str=True)
     write = "confirm" in sig.parameters
+    tool_areas = _TOOL_AREAS.get(fn.__name__, ())
+    if tool_areas and not any(areas.enabled(a) for a in tool_areas):
+        _REMOVED_TOOLS[fn.__name__] = tool_areas
+        return fn  # its area is switched off: not registered, not batchable
 
     @functools.wraps(fn)
     async def wrapper(*args: Any, instance: str | None = None, **kwargs: Any) -> Any:
@@ -166,6 +174,38 @@ def _tool(fn: Any) -> Any:
 
 # Write tools by name (unwrapped, argument-validated): the steps apply_batch may run.
 _WRITE_TOOLS: dict[str, Any] = {}
+# Tools left out because their area is off (NETSCALER_DISABLED_AREAS / NETSCALER_AREAS) → their areas.
+_REMOVED_TOOLS: dict[str, tuple[str, ...]] = {}
+
+
+def _areas_of(names: str, *area: str) -> dict[str, tuple[str, ...]]:
+    return {n: area for n in names.split()}
+
+
+# Which feature area a tool belongs to; a tool is left out when all of its areas are off. Tools not listed
+# here are 'core' and always there.
+_TOOL_AREAS: dict[str, tuple[str, ...]] = {
+    **_areas_of("list_lb_vservers list_services list_servers list_lb_monitors clone_app_setup "
+                "list_persistence_sessions clear_persistence_sessions", "lb"),
+    **_areas_of("list_cs_vservers list_cs_policies list_cs_actions", "cs"),
+    **_areas_of("vserver_stats", "lb", "cs", "gslb"),
+    **_areas_of("vserver_diagnose", "lb", "cs"),
+    **_areas_of("list_certificates upload_ssl_file create_ssl_key", "ssl"),
+    **_areas_of("list_gslb_vservers list_gslb_services list_gslb_sites sync_gslb_config", "gslb"),
+    **_areas_of("list_dns_records list_dns_zones list_dns_nameservers", "dns"),
+    **_areas_of("list_waf_profiles list_waf_policies waf_stats list_waf_rules list_waf_learned_rules list_waf_urls "
+                "export_waf_profile add_waf_rule remove_waf_rule set_waf_rule_state deploy_waf_learned_rules "
+                "discard_waf_learned_rules set_waf_check_actions import_waf_profile rehost_waf_profile", "waf"),
+    **_areas_of("list_bot_profiles list_bot_policies bot_stats list_bot_rules list_bot_detections add_bot_rule "
+                "remove_bot_rule set_bot_detections export_bot_profile import_bot_profile rehost_bot_profile", "bot"),
+    **_areas_of("waf_violations list_enforcement list_signatures update_signatures set_signature_rules "
+                "set_signature_auto_update recent_security_violations", "waf", "bot"),
+    **_areas_of("ha_status ha_failover ha_sync", "ha"),
+    **_areas_of("ping traceroute list_connections packet_trace clear_stats", "diagnostics"),
+    **_areas_of("set_features", "system"),
+    **_areas_of("list_aaa_sessions kill_aaa_sessions", "aaa"),
+    **_areas_of("flush_cache", "cache"),
+}
 # Write tools that delete: they always need a confirmation, even with NETSCALER_CONFIRM_WRITE=false.
 _DELETE_TOOLS = {"delete_object"}
 
@@ -183,6 +223,20 @@ def _require_delete() -> None:
             "Delete tools are disabled. Set NETSCALER_ALLOW_DELETE=true (in addition to "
             "NETSCALER_ALLOW_WRITE=true) to delete objects. dry_run=true previews still work."
         )
+
+
+def _require_area(area: str, *, write: bool) -> None:
+    """Refuse a switched-off area; box-level areas (network, system, ha) need NETSCALER_ALLOW_SYSTEM to write."""
+    if not areas.enabled(area):
+        raise ValueError(f"Area '{area}' is switched off on this server (NETSCALER_DISABLED_AREAS / NETSCALER_AREAS).")
+    if write and area in areas.SYSTEM:
+        _require_write()
+        if not _get_client().settings.allow_system:
+            raise ValueError(
+                f"'{area}' changes the appliance itself (addresses, routes, users, HA …). Set "
+                "NETSCALER_ALLOW_SYSTEM=true (in addition to NETSCALER_ALLOW_WRITE=true) to apply them. "
+                "dry_run=true previews still work."
+            )
 
 
 def _require_write() -> None:
@@ -2134,7 +2188,10 @@ def _features(kind: str) -> list[str]:
     key = (kind or "both").strip().lower()
     if key not in ("waf", "bot", "both"):
         raise ValueError("kind must be 'waf', 'bot' or 'both'.")
-    return ["waf", "bot"] if key == "both" else [key]
+    if key != "both":
+        _require_area(key, write=False)
+        return [key]
+    return [f for f in ("waf", "bot") if areas.enabled(f)]
 
 
 async def _profile_names() -> list[str]:
@@ -2720,27 +2777,25 @@ async def compare_instances(
 # ---- tools: traffic management objects (LB, CS, SSL, rewrite/responder, GSLB, DNS) -------
 
 _KIND_DESC = (
-    "Object type. LB/CS: lb_vserver, cs_vserver, service, service_group, server, cs_policy, cs_action, monitor. "
-    "SSL: ssl_certkey, ssl_vserver / ssl_service / ssl_service_group (the SSL side of a vserver / service; "
-    "update only), ssl_profile, ssl_policy, ssl_action. Rewrite/responder: rewrite_policy, rewrite_action, "
-    "rewrite_policylabel, responder_policy, responder_action, responder_policylabel, responder_htmlpage. "
-    "Policy data: policy_patset, policy_dataset, policy_stringmap, policy_expression. GSLB: gslb_vserver, "
-    "gslb_service, gslb_site. DNS: dns_a, dns_aaaa, dns_cname, dns_txt, dns_ns, dns_soa."
+    "Object type, e.g. lb_vserver, cs_vserver, service, service_group, server, monitor, cs_policy, cs_action, "
+    "ssl_certkey, ssl_vserver (SSL side of a vserver, update only), ssl_profile, rewrite_policy / _action, "
+    "responder_policy / _action, policy_patset, gslb_vserver, dns_a, transform_policy, cache_policy, cmp_policy, "
+    "authentication_vserver, authentication_ldap_action, audit_syslog_action, limit_identifier, tcp_profile, "
+    "http_profile, ns_ip, vlan, route, ns_acl, system_user … list_kinds lists every kind with its NITRO resource, "
+    "key, required attributes and area."
 )
-_STATE_KIND_DESC = "Object type: lb_vserver, cs_vserver, service, service_group, server or gslb_vserver."
+_STATE_KIND_DESC = (
+    "Object type with an enable/disable state: lb_vserver, cs_vserver, service, service_group, server, "
+    "gslb_vserver, authentication_vserver, cr_vserver, ns_ip, ns_ip6, interface, channel, ns_acl, ns_pbr."
+)
 _BINDING_DESC = (
-    "Which relation. LB/CS: lb_vserver_service, lb_vserver_service_group, service_group_member (server:port), "
-    "service_monitor, service_group_monitor, cs_vserver_policy (CS policies, with priority), cs_vserver_default "
-    "(default LB vserver). Policies per feature on a vserver: lb_vserver_<f>_policy / cs_vserver_<f>_policy with "
-    "f = responder, rewrite, appfw, bot, cache, cmp, transform (priority; bindpoint REQUEST/RESPONSE; "
-    "gotopriorityexpression, invoke, labeltype, labelname); lb_vserver_analytics_profile, "
-    "cs_vserver_analytics_profile. SSL: ssl_vserver_certkey (snicert, ca, crlcheck, ocspcheck), "
-    "ssl_service_certkey, ssl_service_group_certkey, ssl_vserver_policy, ssl_profile_cipher (cipherpriority), "
-    "ssl_certkey_link (certificate → CA certificate, one at most). Global (no name): rewrite_global_policy, "
-    "responder_global_policy (priority, type e.g. REQ_DEFAULT / RES_DEFAULT). Labels: "
-    "rewrite_policylabel_policy, responder_policylabel_policy. Data: policy_patset_pattern (String), "
-    "policy_dataset_value (value), policy_stringmap_pattern (key + value). GSLB: gslb_vserver_service, "
-    "gslb_vserver_domain."
+    "Which relation, e.g. lb_vserver_service, lb_vserver_service_group, service_group_member (server:port), "
+    "service_monitor, cs_vserver_policy, cs_vserver_default, lb_vserver_<f>_policy / cs_vserver_<f>_policy "
+    "(f = responder, rewrite, appfw, bot, cache, cmp, transform, appqoe, spillover, authorization, tmtraffic, "
+    "auditsyslog, auditnslog, contentinspection, appflow), ssl_vserver_certkey, ssl_profile_cipher, "
+    "<feature>_global_policy (no name), <feature>_policylabel_policy, authentication_vserver_policy, "
+    "policy_patset_pattern, gslb_vserver_service, vlan_interface, system_user_cmdpolicy … list_kinds lists every "
+    "binding with its parent, identity and area."
 )
 _DRY_RUN_DESC = (
     "Preview only (default). Set false to apply; needs NETSCALER_ALLOW_WRITE and, unless "
@@ -2760,10 +2815,17 @@ def _batch_preview() -> bool:
     return batch is not None and "record" in batch
 
 
+async def _lookup(k: lb.Kind, name: str) -> dict[str, Any]:
+    """GET one name: a path segment, or ?args=<key>:<name> for resources without a GET by name (routes)."""
+    if k.by_args:
+        return await _get_client().get("config", k.resource, args={k.key: name})
+    return await _get_client().get("config", k.resource, resource_name=name)
+
+
 async def _object(k: lb.Kind, name: str) -> dict[str, Any] | None:
     """The live object, or None when it doesn't exist."""
     try:
-        env = await _get_client().get("config", k.resource, resource_name=name)
+        env = await _lookup(k, name)
     except NitroError as exc:
         if _is_missing(exc):
             return None
@@ -2772,14 +2834,15 @@ async def _object(k: lb.Kind, name: str) -> dict[str, Any] | None:
 
 
 async def _records(k: lb.Kind, name: str) -> list[dict[str, Any]]:
-    """Every live record under a name (DNS kinds keep several); [] when there is none."""
+    """Every live record under a name (DNS kinds, routes keep several); [] when there is none."""
     try:
-        env = await _get_client().get("config", k.resource, resource_name=name)
+        env = await _lookup(k, name)
     except NitroError as exc:
         if _is_missing(exc):
             return []
         raise
-    return _rows(env, k.resource)
+    rows = _rows(env, k.resource)
+    return [r for r in rows if str(r.get(k.key, name)).lower() == name.lower()] if k.by_args else rows
 
 
 async def _bound_rows(b: lb.Binding, name: str | None) -> list[dict[str, Any]]:
@@ -2946,6 +3009,7 @@ async def add_object(
     body = lb.add_body(k, name, settings)
     if not dry_run:
         _require_write()
+        _require_area(k.area, write=True)
     if k.multi:
         exists = any(lb.same_record(k, r, body) for r in await _records(k, name))
     else:
@@ -2994,6 +3058,7 @@ async def update_object(
         raise ValueError("Pass settings and/or unset.")
     if not dry_run:
         _require_write()
+        _require_area(k.area, write=True)
     current = await _object(k, name)
     pending = current is None and _batch_preview()
     if current is None and not pending:
@@ -3051,6 +3116,7 @@ async def set_object_state(
         raise ValueError("graceful / delay_seconds only apply when disabling a service, service_group or server.")
     if not dry_run:
         _require_write()
+        _require_area(k.area, write=True)
     names = list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
     member_entries = [lb.entry(lb.BINDINGS["service_group_member"], m) for m in members or []]
     extra: dict[str, Any] = {}
@@ -3130,6 +3196,8 @@ async def change_bindings(
             raise ValueError(f"{b.name} entry {item} needs {', '.join(missing)}.")
     if not dry_run:
         _require_write()
+        for area in lb.binding_areas(b):
+            _require_area(area, write=True)
     rows = await _bound_rows(b, name)
     steps = lb.plan_bindings(b, rows, adds, removes)
     ops = [s for s in steps if s["op"]]
@@ -3203,6 +3271,7 @@ async def delete_object(
     k = lb.kind(kind, operation="delete")
     if not dry_run:
         _require_delete()
+        _require_area(k.area, write=True)
     targets: list[dict[str, Any]] = []
     plan: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -3257,7 +3326,10 @@ async def delete_object(
         if target["result"] != "would delete":
             continue
         try:
-            await _get_client().delete(k.resource, target["name"], args=target.get("args") or None)
+            if k.by_args:  # routes: the network goes into args with the rest
+                await _get_client().delete(k.resource, None, args={k.key: target["name"], **(target.get("args") or {})})
+            else:
+                await _get_client().delete(k.resource, target["name"], args=target.get("args") or None)
             target["result"] = "deleted"
         except NitroError as exc:
             target["result"] = f"error: {exc}"
@@ -3912,7 +3984,9 @@ async def _run_batch(
         summary += " Then save the running configuration."
     preview = {"dry_run": dry_run, **shaped(previews), "save": save, **(extra or {})}
     change = {"args": args, "plans": batch["record"]}
-    deletes = any(name in _DELETE_TOOLS for name, _ in steps)
+    deletes = any(name in _DELETE_TOOLS or name == "ha_failover"
+                  or (name == "nitro_apply" and str(sub.get("operation", "")).strip().lower() == "rm")
+                  for name, sub in steps)
     if not _gate(tool, change, summary, preview, dry_run=dry_run, confirm=confirm,
                  writes=bool(batch["record"]) or save, always=deletes):
         return preview
@@ -3947,6 +4021,657 @@ async def _run_batch(
             out["comparison"] = await _compare_after(steps, names)
         return out
     return {"dry_run": False, **_instance_note(), **results[names[0]], **(extra or {})}
+
+
+# ---- tools: object catalogue, operations, any config resource (1.5.0) ----------------------------------
+
+
+@mcp.tool()
+async def list_kinds(
+    area: Annotated[str | None, Field(description="Only this area (e.g. 'aaa', 'transform', 'network'): every kind and binding with resource, key, required attributes and trimmed fields. Omit for the overview: areas (on/off), and kind / binding names per area.")] = None,
+) -> dict[str, Any]:
+    """What the generic object tools (get_object, list_objects, add_object, update_object, set_object_state,
+    change_bindings, delete_object) can handle, by feature area, and which areas are switched off here.
+
+    Areas marked system (network, system, ha) need NETSCALER_ALLOW_SYSTEM for writes. Anything not listed
+    is still reachable with nitro_get (read) and nitro_apply (write), unless its area is off.
+    """
+    wanted = (area or "").strip().lower() or None
+    if wanted and wanted not in areas.AREAS:
+        raise ValueError(f"area must be one of {list(areas.AREAS)}; got {area!r}.")
+    overview = {
+        name: {"enabled": areas.enabled(name), **({"system": True} if name in areas.SYSTEM else {}), "about": about}
+        for name, about in areas.AREAS.items() if not wanted or name == wanted
+    }
+    kinds = [k for k in lb.KINDS.values() if areas.enabled(k.area) and (not wanted or k.area == wanted)]
+    binds = [b for b in lb.BINDINGS.values()
+             if areas.enabled(*lb.binding_areas(b)) and (not wanted or wanted in lb.binding_areas(b))]
+    out: dict[str, Any] = {"areas": overview}
+    if _REMOVED_TOOLS:
+        out["tools_switched_off"] = sorted(_REMOVED_TOOLS)
+    if not wanted:
+        by_area: dict[str, dict[str, list[str]]] = {}
+        for k in kinds:
+            by_area.setdefault(k.area, {"kinds": [], "bindings": []})["kinds"].append(k.name)
+        for b in binds:
+            by_area.setdefault(lb.binding_areas(b)[0], {"kinds": [], "bindings": []})["bindings"].append(b.name)
+        out["by_area"] = by_area
+        out["next"] = "Call list_kinds(area=...) for the attributes of one area's kinds and bindings."
+        return out
+    out["kinds"] = [{
+        "kind": k.name, "resource": k.resource, "key": k.key,
+        **({"required": list(k.required)} if k.required else {}),
+        **({"one_of": list(k.one_of)} if k.one_of else {}),
+        "operations": [op for op in ("add", "update", "delete") if k.can(op)]
+        + (["enable/disable"] if k.state_field else []),
+        **({"records_per_name": list(k.multi)} if k.multi else {}),
+        "fields": list(k.fields),
+    } for k in kinds]
+    out["bindings"] = [{
+        "binding": b.name, "resource": b.resource, "parent": b.parent or "(global)", "identity": list(b.identity),
+        **({"required": list(b.required)} if b.required else {}), "fields": list(b.fields),
+        **({"single": True} if b.single else {}),
+    } for b in binds]
+    return out
+
+
+def _on_names(row: dict[str, Any], list_attr: str) -> list[str]:
+    """Names switched on in an nsfeature / nsmode answer: its list attribute, else every true flag."""
+    listed = row.get(list_attr)
+    if isinstance(listed, list) and listed:
+        return sorted(str(x).upper() for x in listed)
+    return sorted(k.upper() for k, v in row.items() if v is True or str(v).lower() == "true")
+
+
+@_tool
+async def list_features() -> dict[str, Any]:
+    """Which NetScaler features (LB, CS, SSL, AppFw, …) and modes (USNIP, L3, Edge, …) are switched on
+    (config tree, nsfeature / nsmode)."""
+    feature, mode = await asyncio.gather(_get_client().get("config", "nsfeature"),
+                                         _get_client().get("config", "nsmode"))
+    return {"features_on": _on_names(_one(feature, "nsfeature"), "feature"),
+            "modes_on": _on_names(_one(mode, "nsmode"), "mode")}
+
+
+@_tool
+async def set_features(
+    kind: Annotated[str, Field(description="'feature' (enable/disable ns feature: LB, CS, SSL, REWRITE, RESPONDER, AppFw, Bot, IC, CMP, AAA, …) or 'mode' (enable/disable ns mode: USNIP, L3, Edge, MBF, USIP, …).")],
+    enable: Annotated[list[str] | None, Field(description="Names to switch on, e.g. [\"REWRITE\", \"RESPONDER\"].")] = None,
+    disable: Annotated[list[str] | None, Field(description="Names to switch off.")] = None,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Switch NetScaler features or modes on / off (WRITE, SYSTEM — requires NETSCALER_ALLOW_WRITE and
+    NETSCALER_ALLOW_SYSTEM).
+
+    Disabling a feature stops everything configured under it at once (e.g. all rewrite policies). The
+    preview shows the current state of each name. Live immediately; persist with save_config.
+    """
+    args = _call_args(locals())
+    kind = (kind or "").strip().lower()
+    if kind not in ("feature", "mode"):
+        raise ValueError("kind must be 'feature' or 'mode'.")
+    on = sorted({n.strip().upper() for n in enable or [] if n and n.strip()})
+    off = sorted({n.strip().upper() for n in disable or [] if n and n.strip()})
+    if not on and not off:
+        raise ValueError("Pass enable and/or disable.")
+    if both := set(on) & set(off):
+        raise ValueError(f"{sorted(both)} are in both enable and disable.")
+    if not dry_run:
+        _require_area("system", write=True)
+    resource = f"ns{kind}"
+    now = set(_on_names(_one(await _get_client().get("config", resource), resource), kind))
+    todo_on, todo_off = [n for n in on if n not in now], [n for n in off if n in now]
+    out: dict[str, Any] = {
+        "kind": kind, "dry_run": dry_run,
+        "enable": {n: "already on" if n in now else "would enable" for n in on},
+        "disable": {n: "would disable" if n in now else "already off" for n in off},
+    }
+    summary = f"{kind.capitalize()}s: enable {', '.join(todo_on) or '-'}; disable {', '.join(todo_off) or '-'}."
+    if not _gate("set_features", {"args": args, "plan": [todo_on, todo_off]}, summary, out, dry_run=dry_run,
+                 confirm=confirm, writes=bool(todo_on or todo_off)):
+        return out
+    for verb, names, shown in (("enable", todo_on, out["enable"]), ("disable", todo_off, out["disable"])):
+        if not names:
+            continue
+        try:
+            await _get_client().action(resource, verb, {kind: names})
+            shown.update({n: f"{verb}d" for n in names})
+        except NitroError as exc:
+            shown.update({n: f"error: {exc}" for n in names})
+            out["error"] = str(exc)
+    return out
+
+
+# Option values that are secrets in CLI config lines (-password, -radKey, -ldapBindDnPassword, -clientSecret …).
+_CONFIG_SECRET = re.compile(r"(-\w*(?:pass|secret|radkey|authkey|passphrase)\w*\s+)(\"(?:[^\"\\]|\\.)*\"|\S+)", re.I)
+
+
+def _mask_config(line: str) -> str:
+    return _CONFIG_SECRET.sub(r"\1***", line)
+
+
+async def _config_text(resource: str) -> list[str]:
+    """The lines of the running (nsrunningconfig) or saved (nssavedconfig) configuration."""
+    row = _one(await _get_client().get("config", resource), resource)
+    text = row.get("response") or row.get("textblob") or next(
+        (v for v in row.values() if isinstance(v, str) and "\n" in v), "")
+    return [ln.rstrip() for ln in str(text).splitlines() if ln.strip()]
+
+
+@_tool
+async def search_running_config(
+    contains: Annotated[str | None, Field(description="Case-insensitive text the line must contain, e.g. 'lb_app' or 'bind ssl vserver'.")] = None,
+    regex: Annotated[str | None, Field(description="Python regular expression the line must match instead, e.g. '^add (rewrite|responder) policy'.")] = None,
+    limit: Annotated[int, Field(description="Max lines to return.", ge=1, le=2000)] = 200,
+) -> dict[str, Any]:
+    """Search the running configuration ('show ns runningConfig') line by line — every add/set/bind command
+    that mentions an object, across all features. Secret option values are masked."""
+    if not contains and not regex:
+        raise ValueError("Pass contains or regex.")
+    try:
+        pattern = re.compile(regex, re.I) if regex else None
+    except re.error as exc:
+        raise ValueError(f"regex does not compile: {exc}") from None
+    needle = (contains or "").lower()
+    lines = await _config_text("nsrunningconfig")
+    hits = [ln for ln in lines if (pattern.search(ln) if pattern else needle in ln.lower())]
+    return {"total_lines": len(lines), "matches": len(hits), "lines": [_mask_config(ln) for ln in hits[:limit]]}
+
+
+# Lines that differ between running and saved config without being a change (comments, timestamps).
+_CONFIG_NOISE = re.compile(r"^#|lastconfig", re.I)
+
+
+@_tool
+async def unsaved_changes(
+    limit: Annotated[int, Field(description="Max diff lines to return.", ge=1, le=2000)] = 300,
+) -> dict[str, Any]:
+    """What changed since the last 'save ns config': the configchanged flag and times (nsconfig), and the
+    command lines that differ between the running and the saved configuration ('+' = only in running,
+    '-' = only in saved). Secret option values are masked. Persist with save_config."""
+    state = _one(await _get_client().get("config", "nsconfig"), "nsconfig")
+    running, saved = await asyncio.gather(_config_text("nsrunningconfig"), _config_text("nssavedconfig"))
+    run_count = Counter(ln for ln in running if not _CONFIG_NOISE.search(ln))
+    saved_count = Counter(ln for ln in saved if not _CONFIG_NOISE.search(ln))
+    added = list((run_count - saved_count).elements())
+    removed = list((saved_count - run_count).elements())
+    diff = [f"+ {_mask_config(ln)}" for ln in added] + [f"- {_mask_config(ln)}" for ln in removed]
+    return {
+        "configchanged": state.get("configchanged"),
+        "lastconfigchangedtime": state.get("lastconfigchangedtime"),
+        "lastconfigsavetime": state.get("lastconfigsavetime"),
+        "only_in_running": len(added), "only_in_saved": len(removed),
+        "diff": diff[:limit], **({"truncated": len(diff)} if len(diff) > limit else {}),
+    }
+
+
+_KEY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}")
+
+
+def _is_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip())
+    except ValueError:
+        return False
+    return True
+
+
+@_tool
+async def create_ssl_key(
+    name: Annotated[str, Field(description="Base file name in /nsconfig/ssl, e.g. 'app.example.com-2027' → app.example.com-2027.key and .csr.")],
+    common_name: Annotated[str, Field(description="Subject CN, e.g. 'app.example.com'.")],
+    country: Annotated[str, Field(description="Subject C (two letters), e.g. 'AT'.", min_length=2, max_length=2)],
+    state: Annotated[str, Field(description="Subject ST, e.g. 'Vienna'.")],
+    organization: Annotated[str, Field(description="Subject O.")],
+    san: Annotated[list[str] | None, Field(description="Subject alternative names: DNS names or IPs, e.g. [\"app.example.com\", \"www.example.com\"]. The CN is added when missing.")] = None,
+    organization_unit: Annotated[str | None, Field(description="Subject OU.")] = None,
+    locality: Annotated[str | None, Field(description="Subject L.")] = None,
+    email: Annotated[str | None, Field(description="Subject emailAddress.")] = None,
+    key_type: Annotated[str, Field(description="'rsa' (default) or 'ecdsa'.")] = "rsa",
+    bits: Annotated[int, Field(description="RSA key size.", ge=2048, le=4096)] = 2048,
+    curve: Annotated[str, Field(description="ECDSA curve: 'P_256' or 'P_384'.")] = "P_256",
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Create a private key and a certificate signing request on the appliance (create ssl rsakey / ecdsakey,
+    create ssl certReq) and return the CSR to hand to the CA (WRITE — requires NETSCALER_ALLOW_WRITE).
+
+    The key never leaves the appliance and is not shown. Existing files are never overwritten. When the CA
+    returns the certificate: upload_ssl_file, then add_object(kind='ssl_certkey', cert=<file>,
+    key=<name>.key) or update_object to renew an existing certkey.
+    """
+    args = _call_args(locals())
+    if not _KEY_NAME.fullmatch(name or "") or ".." in name:
+        raise ValueError(f"name must be a bare file name (letters, digits, '.', '_', '-'); got {name!r}.")
+    key_type = (key_type or "").strip().lower()
+    if key_type not in ("rsa", "ecdsa"):
+        raise ValueError("key_type must be 'rsa' or 'ecdsa'.")
+    if key_type == "ecdsa" and curve not in ("P_256", "P_384"):
+        raise ValueError("curve must be 'P_256' or 'P_384'.")
+    if not dry_run:
+        _require_write()
+    key_file, csr_file = f"{name}.key", f"{name}.csr"
+    names = list(dict.fromkeys(n.strip() for n in [common_name, *(san or [])] if n and n.strip()))
+    alt = " ".join(("IP:" if _is_ip(n) else "DNS:") + n for n in names)
+    key_body = ({"keyfile": f"{_SSL_DIR}/{key_file}", "bits": bits, "exponent": "F4", "keyform": "PEM"}
+                if key_type == "rsa" else {"keyfile": f"{_SSL_DIR}/{key_file}", "curve": curve, "keyform": "PEM"})
+    csr_body = {k: v for k, v in {
+        "reqfile": f"{_SSL_DIR}/{csr_file}", "keyfile": f"{_SSL_DIR}/{key_file}", "keyform": "PEM",
+        "countryname": country.upper(), "statename": state, "organizationname": organization,
+        "organizationunitname": organization_unit, "localityname": locality, "commonname": common_name,
+        "emailaddress": email, "subjectaltname": alt, "digestmethod": "SHA256",
+    }.items() if v}
+    clash = [f for f in (key_file, csr_file) if await _ssl_file(f) is not None]
+    if clash:
+        raise ValueError(f"{', '.join(clash)} already exist(s) in {_SSL_DIR}; pick another name (nothing is overwritten).")
+    out: dict[str, Any] = {"dry_run": dry_run, "key_file": key_file, "csr_file": csr_file,
+                           "key": {f"ssl{key_type}key create": key_body}, "csr": {"sslcertreq create": csr_body}}
+    summary = f"Create {key_type.upper()} key {key_file} and CSR {csr_file} for {common_name}."
+    if not _gate("create_ssl_key", {"args": args}, summary, out, dry_run=dry_run, confirm=confirm):
+        return out
+    await _get_client().action(f"ssl{key_type}key", "create", key_body)
+    await _get_client().action("sslcertreq", "create", csr_body)
+    csr = await _ssl_file(csr_file)
+    out["csr_pem"] = csr.decode("ascii", "replace") if csr else None
+    out["next"] = ("Send csr_pem to the CA. Then upload_ssl_file the certificate and add_object(kind='ssl_certkey', "
+                   f"settings={{'cert': '<file>', 'key': '{key_file}'}}).")
+    return out
+
+
+def _utility_output(env: dict[str, Any], resource: str) -> Any:
+    row = _one(env, resource)
+    return row.get("response") or env.get("response") or row or env
+
+
+@_tool
+async def ping(
+    host: Annotated[str, Field(description="Host name or IP to ping from the appliance.")],
+    count: Annotated[int, Field(description="Echo requests.", ge=1, le=10)] = 3,
+    source_ip: Annotated[str | None, Field(description="Source IP (an NSIP/SNIP) to ping from.")] = None,
+    traffic_domain: Annotated[int | None, Field(description="Traffic domain id.", ge=0)] = None,
+) -> dict[str, Any]:
+    """Ping a host from the appliance (NITRO utility ping): does a backend answer from the NetScaler's point
+    of view? Not a configuration change."""
+    body = {"hostName": host, "c": count, **({"S": source_ip} if source_ip else {}),
+            **({"T": traffic_domain} if traffic_domain is not None else {})}
+    return {"host": host, "output": _utility_output(await _get_client().add("ping", body), "ping")}
+
+
+@_tool
+async def traceroute(
+    host: Annotated[str, Field(description="Host name or IP.")],
+    max_hops: Annotated[int, Field(description="Max TTL.", ge=1, le=30)] = 15,
+    protocol: Annotated[str, Field(description="'UDP' (default) or 'ICMP'.")] = "UDP",
+    source_ip: Annotated[str | None, Field(description="Source IP to trace from.")] = None,
+) -> dict[str, Any]:
+    """Trace the route to a host from the appliance (NITRO utility traceroute). Not a configuration change."""
+    protocol = (protocol or "UDP").upper()
+    if protocol not in ("UDP", "ICMP"):
+        raise ValueError("protocol must be 'UDP' or 'ICMP'.")
+    body = {"host": host, "m": max_hops, "P": protocol, **({"s": source_ip} if source_ip else {})}
+    return {"host": host, "output": _utility_output(await _get_client().add("traceroute", body), "traceroute")}
+
+
+_CONN_FIELDS = ("sourceip", "sourceport", "destip", "destport", "svctype", "state", "idletime", "name",
+                "linksourceip", "linksourceport", "linkdestip", "linkdestport", "linkstate", "linkidletime")
+
+
+@_tool
+async def list_connections(
+    filter_expression: Annotated[str | None, Field(description="Connection filter, e.g. 'CONNECTION.SRCIP.EQ(10.0.0.5)', 'CONNECTION.DSTPORT.EQ(443)'.")] = None,
+    limit: Annotated[int, Field(description="Max connections to return.", ge=1, le=1000)] = 100,
+) -> dict[str, Any]:
+    """Current connections through the appliance (show connectiontable), each with its linked
+    server-side connection. Use a filter: an unfiltered table can be very large."""
+    lookup = {"filterexpression": filter_expression, "link": "true"} if filter_expression else {"link": "true"}
+    env = await _get_client().get("config", "nsconnectiontable", args=lookup)
+    rows = _rows(env, "nsconnectiontable")
+    return {"total": len(rows), "connections": [_pick(r, _CONN_FIELDS) for r in rows[:limit]]}
+
+
+_PERSIST_FIELDS = ("vservername", "typestring", "srcip", "destip", "destport", "persistenceparam", "timeout",
+                   "referencecount")
+
+
+@_tool
+async def list_persistence_sessions(
+    vserver: Annotated[str | None, Field(description="LB vserver; omit for all.")] = None,
+    limit: Annotated[int, Field(description="Max sessions to return.", ge=1, le=1000)] = 100,
+) -> dict[str, Any]:
+    """Persistence sessions (show lb persistentSessions): which client sticks to which server, and for how long."""
+    env = await _get_client().get("config", "lbpersistentsessions", args={"vserver": vserver} if vserver else None)
+    rows = _rows(env, "lbpersistentsessions")
+    return {"total": len(rows), "sessions": [_pick(r, _PERSIST_FIELDS) for r in rows[:limit]]}
+
+
+@_tool
+async def clear_persistence_sessions(
+    vserver: Annotated[str | None, Field(description="LB vserver whose sessions to clear; omit for every vserver.")] = None,
+    persistence_parameter: Annotated[str | None, Field(description="Only the session with this value (client IP, cookie value …).")] = None,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Clear persistence sessions (clear lb persistentSessions), e.g. to move clients off a drained server
+    (WRITE — requires NETSCALER_ALLOW_WRITE). Clients are load balanced anew on their next request."""
+    args = _call_args(locals())
+    if not dry_run:
+        _require_write()
+    env = await _get_client().get("config", "lbpersistentsessions", args={"vserver": vserver} if vserver else None)
+    count = len(_rows(env, "lbpersistentsessions"))
+    body = {k: v for k, v in {"vserver": vserver, "persistenceparameter": persistence_parameter}.items() if v}
+    out: dict[str, Any] = {"dry_run": dry_run, "sessions_now": count, "nitro": {"lbpersistentsessions clear": body}}
+    summary = f"Clear persistence sessions of {vserver or 'every vserver'}" + (
+        f" for {persistence_parameter}." if persistence_parameter else f" ({count} now).")
+    if not _gate("clear_persistence_sessions", {"args": args}, summary, out, dry_run=dry_run, confirm=confirm):
+        return out
+    await _get_client().action("lbpersistentsessions", "clear", body)
+    out["result"] = "cleared"
+    return out
+
+
+@_tool
+async def packet_trace(
+    action: Annotated[str, Field(description="'status', 'start' or 'stop'.")],
+    filter: Annotated[str | None, Field(description="start: trace filter, e.g. 'CONNECTION.IP.EQ(10.0.0.5) && CONNECTION.PORT.EQ(443)'.")] = None,
+    seconds: Annotated[int | None, Field(description="start: stop by itself after this many seconds.", ge=1, le=3600)] = None,
+    size: Annotated[int, Field(description="start: bytes per packet (0 = whole packet).", ge=0, le=65535)] = 164,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Start / stop / check an nstrace packet capture on the appliance (files under /var/nstrace)
+    (WRITE for start/stop, SYSTEM — requires NETSCALER_ALLOW_WRITE and NETSCALER_ALLOW_SYSTEM; status is a read).
+
+    Packet captures contain traffic contents; start them narrowly filtered and stop them when done.
+    SSL session keys are never captured by this tool.
+    """
+    args = _call_args(locals())
+    action = (action or "").strip().lower()
+    if action not in ("status", "start", "stop"):
+        raise ValueError("action must be 'status', 'start' or 'stop'.")
+    state = _one(await _get_client().get("config", "nstrace"), "nstrace")
+    now = {k: state.get(k) for k in ("state", "scope", "tracelocation", "filter")}
+    if action == "status":
+        return {"trace": now}
+    if not dry_run:
+        _require_write()
+        if not _get_client().settings.allow_system:
+            raise ValueError("Packet traces need NETSCALER_ALLOW_SYSTEM=true (in addition to NETSCALER_ALLOW_WRITE).")
+    body: dict[str, Any] = {}
+    if action == "start":
+        body = {k: v for k, v in {"filter": filter, "time": seconds, "size": size}.items() if v is not None}
+    out: dict[str, Any] = {"dry_run": dry_run, "trace_now": now, "nitro": {f"nstrace {action}": body}}
+    summary = f"{action.capitalize()} the packet trace" + (f" with filter {filter}." if filter else ".")
+    if not _gate("packet_trace", {"args": args}, summary, out, dry_run=dry_run, confirm=confirm):
+        return out
+    await _get_client().action("nstrace", action, body)
+    out["result"] = "started" if action == "start" else "stopped"
+    return out
+
+
+@_tool
+async def clear_stats(
+    level: Annotated[str, Field(description="'global' (global counters) or 'all' (device counters too).")] = "global",
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Reset the statistics counters (clear ns stats), e.g. before a test run (WRITE — requires
+    NETSCALER_ALLOW_WRITE). Configuration is not touched; the old counters are gone."""
+    args = _call_args(locals())
+    level = (level or "").strip().lower()
+    if level not in ("global", "all"):
+        raise ValueError("level must be 'global' or 'all'.")
+    if not dry_run:
+        _require_write()
+    out: dict[str, Any] = {"dry_run": dry_run, "nitro": {"nsstats clear": {"cleanuplevel": level}}}
+    if not _gate("clear_stats", {"args": args}, f"Clear {level} statistics counters.", out, dry_run=dry_run,
+                 confirm=confirm):
+        return out
+    await _get_client().action("nsstats", "clear", {"cleanuplevel": level})
+    out["result"] = "cleared"
+    return out
+
+
+_AAA_SESSION_FIELDS = ("username", "groupname", "publicip", "publicport", "intranetip", "privateip", "destip",
+                       "destport", "peid")
+
+
+def _aaa_lookup(username: str | None, groupname: str | None, ip: str | None) -> dict[str, str] | None:
+    lookup = {k: v for k, v in {"username": username, "groupname": groupname, "iip": ip}.items() if v}
+    return lookup or None
+
+
+@_tool
+async def list_aaa_sessions(
+    username: Annotated[str | None, Field(description="Only this user's sessions.")] = None,
+    groupname: Annotated[str | None, Field(description="Only this group's sessions.")] = None,
+    ip: Annotated[str | None, Field(description="Only the session with this intranet IP.")] = None,
+    limit: Annotated[int, Field(description="Max sessions to return.", ge=1, le=1000)] = 100,
+) -> dict[str, Any]:
+    """Active AAA (authentication / AAA-TM) sessions (show aaa session)."""
+    env = await _get_client().get("config", "aaasession", args=_aaa_lookup(username, groupname, ip))
+    rows = _rows(env, "aaasession")
+    return {"total": len(rows), "sessions": [_pick(r, _AAA_SESSION_FIELDS) for r in rows[:limit]]}
+
+
+@_tool
+async def kill_aaa_sessions(
+    username: Annotated[str | None, Field(description="Kill this user's sessions.")] = None,
+    groupname: Annotated[str | None, Field(description="Kill this group's sessions.")] = None,
+    ip: Annotated[str | None, Field(description="Kill the session with this intranet IP.")] = None,
+    all_sessions: Annotated[bool, Field(description="Kill every AAA session (everyone has to log in again).")] = False,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """End AAA sessions (kill aaa session) — the users have to log in again (WRITE — requires
+    NETSCALER_ALLOW_WRITE). Pass a user, group or IP, or all_sessions=true."""
+    args = _call_args(locals())
+    lookup = _aaa_lookup(username, groupname, ip)
+    if bool(lookup) == all_sessions:
+        raise ValueError("Pass username / groupname / ip, or all_sessions=true (not both).")
+    if not dry_run:
+        _require_write()
+    env = await _get_client().get("config", "aaasession", args=lookup)
+    count = len(_rows(env, "aaasession"))
+    body: dict[str, Any] = {"all": True} if all_sessions else dict(lookup or {})
+    out: dict[str, Any] = {"dry_run": dry_run, "sessions_matching": count, "nitro": {"aaasession kill": body}}
+    summary = f"Kill {count} AAA session(s) of " + ("EVERY user." if all_sessions else f"{lookup}.")
+    if not _gate("kill_aaa_sessions", {"args": args, "count": count}, summary, out, dry_run=dry_run, confirm=confirm):
+        return out
+    await _get_client().action("aaasession", "kill", body)
+    out["result"] = "killed"
+    return out
+
+
+@_tool
+async def flush_cache(
+    content_group: Annotated[str, Field(description="Integrated-caching content group to flush (e.g. 'DEFAULT').")],
+    host: Annotated[str | None, Field(description="Only objects of this host.")] = None,
+    query: Annotated[str | None, Field(description="Only objects whose URL query matches.")] = None,
+    selector_value: Annotated[str | None, Field(description="Only objects with this selector value.")] = None,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Flush cached objects of a content group (flush cache contentGroup), e.g. after a deployment
+    (WRITE — requires NETSCALER_ALLOW_WRITE). The next requests go to the servers again."""
+    args = _call_args(locals())
+    if not dry_run:
+        _require_write()
+    body = {k: v for k, v in {"name": content_group, "host": host, "query": query,
+                              "selectorvalue": selector_value}.items() if v}
+    out: dict[str, Any] = {"dry_run": dry_run, "nitro": {"cachecontentgroup flush": body}}
+    if not _gate("flush_cache", {"args": args}, f"Flush cache content group {content_group}.", out,
+                 dry_run=dry_run, confirm=confirm):
+        return out
+    await _get_client().action("cachecontentgroup", "flush", body)
+    out["result"] = "flushed"
+    return out
+
+
+async def _ha_nodes() -> list[dict[str, Any]]:
+    try:
+        return [_pick(r, _HANODE_FIELDS) for r in _rows(await _get_client().get("config", "hanode"), "hanode")]
+    except NitroError as exc:
+        return [{"error": str(exc)}]
+
+
+@_tool
+async def ha_failover(
+    force: Annotated[bool, Field(description="Fail over even when the secondary is not ready (-force). Only when the normal failover is refused and you know why.")] = False,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Fail over the HA pair: the secondary becomes primary (force ha failover) (WRITE, SYSTEM — requires
+    NETSCALER_ALLOW_WRITE and NETSCALER_ALLOW_SYSTEM; always confirmed).
+
+    Connections without connection failover are dropped. The preview shows both nodes' state; run it
+    against the current primary. Always asks for confirmation, even with NETSCALER_CONFIRM_WRITE=false.
+    """
+    args = _call_args(locals())
+    if not dry_run:
+        _require_area("ha", write=True)
+    nodes = await _ha_nodes()
+    out: dict[str, Any] = {"dry_run": dry_run, "nodes": nodes, "nitro": {"hafailover Force": {"force": force}}}
+    summary = "HA FAILOVER: the secondary node becomes primary" + (" (forced)." if force else ".")
+    if not _gate("ha_failover", {"args": args, "nodes": nodes}, summary, out, dry_run=dry_run, confirm=confirm,
+                 always=True):
+        return out
+    await _get_client().action("hafailover", "Force", {"force": force})
+    out["result"] = "failover started"
+    return out
+
+
+@_tool
+async def ha_sync(
+    force: Annotated[bool, Field(description="Sync even if the configurations look in sync (-force).")] = True,
+    save: Annotated[bool, Field(description="Save the configuration on the secondary afterwards (-save YES).")] = True,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Push the primary's configuration to the secondary (force ha sync) (WRITE, SYSTEM — requires
+    NETSCALER_ALLOW_WRITE and NETSCALER_ALLOW_SYSTEM). Run against the primary."""
+    args = _call_args(locals())
+    if not dry_run:
+        _require_area("ha", write=True)
+    nodes = await _ha_nodes()
+    body = {"force": force, "save": "YES" if save else "NO"}
+    out: dict[str, Any] = {"dry_run": dry_run, "nodes": nodes, "nitro": {"hasync Force": body}}
+    if not _gate("ha_sync", {"args": args}, "Sync the HA configuration to the secondary.", out, dry_run=dry_run,
+                 confirm=confirm):
+        return out
+    await _get_client().action("hasync", "Force", body)
+    out["result"] = "sync started"
+    return out
+
+
+_APPLY_OPS = ("add", "set", "unset", "bind", "unbind", "rm", "action")
+_RESOURCE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,80}")
+_ACTION_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,40}")
+
+
+@_tool
+async def nitro_apply(
+    operation: Annotated[str, Field(description="add (POST), set (PUT), unset (POST ?action=unset), bind (PUT on a *_binding resource), unbind (DELETE on a *_binding resource), rm (DELETE an object; needs NETSCALER_ALLOW_DELETE, always confirmed) or action (POST ?action=<action>, e.g. enable, disable, rename, apply, link, Import, update).")],
+    resourcetype: Annotated[str, Field(description="NITRO config resource, e.g. 'vpnvserver', 'lbparameter', 'nsacls', 'appflowparam', 'lbvserver_auditsyslogpolicy_binding'.")],
+    attributes: Annotated[dict[str, Any] | None, Field(description="The resource body: NITRO attribute names as in the CLI, lower case, including the key, e.g. {\"name\": \"vs_gw\", \"servicetype\": \"SSL\", \"ipv46\": \"10.0.0.60\", \"port\": 443}. unset: the key attributes only.")] = None,
+    name: Annotated[str | None, Field(description="rm / unbind: the object's name (path segment). add / set / unset / action: optional, to show the current object in the preview.")] = None,
+    args: Annotated[dict[str, str] | str | None, Field(description="rm / unbind: DELETE ?args=, e.g. {\"policyname\": \"p1\", \"bindpoint\": \"REQUEST\"} or 'type:HTTP'.")] = None,
+    unset: Annotated[list[str] | None, Field(description="unset: attributes to reset to their default.")] = None,
+    action: Annotated[str | None, Field(description="operation=action: the NITRO action name (case matters: 'Import', 'Force').")] = None,
+    dry_run: Annotated[bool, Field(description=_DRY_RUN_DESC)] = True,
+    confirm: Annotated[str | None, Field(description=_CONFIRM_DESC)] = None,
+) -> dict[str, Any]:
+    """Write to any NITRO config resource the curated tools don't model — Gateway / VPN, parameters
+    (lbparameter, nshttpparam, …), ACL apply, SNMP traps, … (WRITE — requires NETSCALER_ALLOW_WRITE;
+    rm also NETSCALER_ALLOW_DELETE; network / system / ha resources also NETSCALER_ALLOW_SYSTEM).
+
+    Prefer add_object / update_object / change_bindings / delete_object for kinds list_kinds names: they
+    plan against the live state. The preview shows the exact request and, when name is given, the
+    current object with before/after per attribute. Refused: switched-off areas and resources this server
+    never writes (install/upgrade, reboot/shutdown, ns config (use save_config), licences, system files,
+    backups, cluster, FIPS, partitions). Passwords are masked. Live at once; persist with save_config.
+    """
+    call = _call_args(locals())
+    op = (operation or "").strip().lower()
+    if op not in _APPLY_OPS:
+        raise ValueError(f"operation must be one of {list(_APPLY_OPS)}; got {operation!r}.")
+    rt = (resourcetype or "").strip()
+    if not _RESOURCE_NAME.fullmatch(rt):
+        raise ValueError(f"resourcetype must be a NITRO resource name like 'vpnvserver'; got {resourcetype!r}.")
+    rt = "Interface" if rt.lower() == "interface" else rt.lower()
+    if areas.blocked(rt):
+        raise ValueError(f"{rt!r} is never written by this server (patching, reboot, licences, files, backups, "
+                         "clearing / re-addressing the configuration). Use the NetScaler GUI / CLI.")
+    area = areas.resource_area(rt)
+    _require_area(area, write=False)
+    is_binding = rt.endswith("_binding")
+    if op in ("bind", "unbind") and not is_binding:
+        raise ValueError(f"{op} works on *_binding resources; {rt!r} is not one.")
+    if op in ("add", "set", "unset", "rm") and is_binding:
+        raise ValueError(f"{rt!r} is a binding: use bind / unbind (or change_bindings).")
+    if op == "action" and not (action and _ACTION_NAME.fullmatch(action)):
+        raise ValueError("operation=action needs action=<NITRO action name>, e.g. 'enable', 'apply', 'Import'.")
+    if op == "action" and action.lower() in ("add", "delete", "save"):
+        raise ValueError(f"action {action!r} is not allowed here; use the matching operation (save: save_config).")
+    if op == "unset" and not unset:
+        raise ValueError("operation=unset needs unset=[attribute, ...].")
+    if op in ("rm", "unbind") and not (name or args):
+        raise ValueError(f"operation={op} needs name and/or args to identify what to remove.")
+    if op not in ("rm", "unbind") and not attributes:
+        raise ValueError(f"operation={op} needs attributes (the resource body, including its key).")
+    body = dict(attributes or {})
+    lookup = _pairs(args, "args")
+    if not dry_run:
+        if op == "rm":
+            _require_delete()
+        else:
+            _require_write()
+        _require_area(area, write=True)
+    current: dict[str, Any] | None = None
+    if name and not is_binding:
+        try:
+            current = _one(await _get_client().get("config", rt, resource_name=name), rt) or None
+        except NitroError as exc:
+            if not _is_missing(exc):
+                raise
+    unset_body = {**body, **{a: True for a in unset or []}}
+    method, path, payload = {
+        "add": ("POST", f"config/{rt}", {rt: body}),
+        "set": ("PUT", f"config/{rt}", {rt: body}),
+        "bind": ("PUT", f"config/{rt}", {rt: body}),
+        "unset": ("POST", f"config/{rt}?action=unset", {rt: unset_body}),
+        "action": ("POST", f"config/{rt}?action={action}", {rt: body}),
+        "rm": ("DELETE", f"config/{rt}" + (f"/{name}" if name else ""), {"args": lookup}),
+        "unbind": ("DELETE", f"config/{rt}" + (f"/{name}" if name else ""), {"args": lookup}),
+    }[op]
+    out: dict[str, Any] = {"dry_run": dry_run, "operation": op, "resourcetype": rt, "area": area,
+                           "request": {"method": method, "path": path, "payload": lb.mask(payload)}}
+    if name and not is_binding:
+        out["current"] = lb.mask(current) if current is not None else "not found"
+    if op == "set" and current is not None:
+        out["changes"] = lb.mask({a: {"before": current.get(a), "after": v}
+                                  for a, v in waf.settings_changes(body, current).items()})
+    if op == "add" and current is not None:
+        out["note"] = "An object with this name exists already; the appliance will refuse the add (use set)."
+    summary = f"nitro_apply {op} {rt}" + (f" '{name}'" if name else "") + (f" action={action}" if action else "") + "."
+    if op == "rm":
+        summary = "DELETE: " + summary
+    if not _gate("nitro_apply", {"args": call, "current": current}, summary, out, dry_run=dry_run, confirm=confirm,
+                 always=op == "rm"):
+        return out
+    client = _get_client()
+    if op == "add":
+        await client.add(rt, body)
+    elif op in ("set", "bind"):
+        await client.update(rt, body)
+    elif op == "unset":
+        await client.action(rt, "unset", unset_body)
+    elif op == "action":
+        await client.action(rt, action or "", body)
+    else:
+        await client.delete(rt, name or None, args=lookup)
+    out["result"] = "done"
+    return out
 
 
 # ---- tool: raw escape hatch ---------------------------------------------
@@ -3993,6 +4718,7 @@ async def nitro_get(
     """
     if tree not in ("config", "stat"):
         raise ValueError("tree must be 'config' or 'stat'.")
+    _require_area(areas.resource_area(resourcetype), write=False)
     filt, lookup = _pairs(filter, "filter"), _pairs(args, "args")
     return await _get_client().get(
         tree,
@@ -4013,6 +4739,7 @@ GUARD = harden(
     mcp, server='netscaler-mcp', version=__version__, errors=(NitroError,),
     untrusted_keys={'message', 'url', 'line', 'lines', 'log'},
     secret_scan_exempt={'upload_ssl_file'},
+    destructive={'nitro_apply'},  # its rm deletes (always confirmed in the tool as well)
 )
 
 
@@ -4020,6 +4747,8 @@ def main() -> None:
     """Console entry point: load settings, wire transport, and run the server."""
     global _clients, _default_instance
     try:
+        if areas.UNKNOWN:
+            raise ConfigError(f"Unknown feature area(s) {', '.join(areas.UNKNOWN)}; valid: {', '.join(areas.AREAS)}.")
         instances, _default_instance = load_instances()
     except ConfigError as exc:
         print(f"netscaler-mcp: {exc}", file=sys.stderr)
