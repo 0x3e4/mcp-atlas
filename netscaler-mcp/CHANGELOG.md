@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - More secret attributes are masked in previews and results (LDAP bind password, RADIUS / TACACS keys, OAuth
   client secret, cookie passphrase, …).
 - `nitro_get` refuses resources of a switched-off area.
+- Dependencies (each release at least 7 days old): httpcore2 2.17.0, httpx 0.29.0, httpx2 2.17.0, opentelemetry-api 1.45.3, typer 0.29.3, uvicorn 0.55.0.
+- Held back by the 7-day rule: cryptography 51.0.1, idna 3.21, opentelemetry-api 1.46.1 (2026-12-04, from 2026-12-11), httpx2 / httpcore2 2.18.1, uvicorn 0.56.0 (2026-12-07, from 2026-12-14) and Poetry 2.5.3 in the image (2026-12-08, from 2026-12-15).
 - The `kind` / `binding` parameter descriptions are shorter and point to `list_kinds`.
 
 ### Notes
