@@ -3048,7 +3048,7 @@ async def update_object(
 
     Shows before/after per attribute and only sends attributes whose value differs. ssl_certkey cert / key /
     password / inform go through 'update ssl certKey' and are always sent (a renewed file often keeps its
-    name). Attributes NetScaler can't change in place are rejected by the appliance and named in the
+    name). A limit_identifier's mode is sent along with a changed limittype (the appliance needs both). Attributes NetScaler can't change in place are rejected by the appliance and named in the
     result. Inside apply_batch, an object created by an earlier step may not exist yet in the preview.
     Passwords are masked. Previews by default. Live immediately once applied; persist with save_config.
     """
@@ -3064,8 +3064,11 @@ async def update_object(
     if current is None and not pending:
         raise ValueError(f"No {k.name} named {name!r} (NITRO {k.resource}).")
     changes, action, reset, table = lb.update_plan(k, current or {}, settings, unset)
+    along = lb.companions(k, changes, settings, current or {}, strict=not pending)
+    table.update({a: {"before": (current or {}).get(a), "after": v, "via": f"sent with {trigger}"}
+                  for a, (v, trigger) in along.items()})
     out: dict[str, Any] = {"kind": k.name, "name": name, "dry_run": dry_run, "changes": table,
-                           "unchanged": sorted(set(settings or {}) - set(changes) - set(action))}
+                           "unchanged": sorted(set(settings or {}) - set(changes) - set(action) - set(along))}
     if pending:
         out["note"] = f"{k.name} '{name}' does not exist yet; an earlier step of this batch is expected to create it."
     summary = f"Change {len(table)} setting(s) of {k.name} '{name}'."
@@ -3073,7 +3076,8 @@ async def update_object(
     if not _gate("update_object", {"args": args}, summary, out, dry_run=dry_run, confirm=confirm,
                  writes=bool(table)):
         return out
-    ident = {k.key: name, **{a: (current or {}).get(a) for a in k.ident_extra}}
+    # carried in every PUT, also when a rejected set is retried attribute by attribute
+    ident = {k.key: name, **{a: (current or {}).get(a) for a in k.ident_extra}, **{a: v for a, (v, _) in along.items()}}
     errors = await _update_attrs(k.resource, ident, changes) if changes else []
     if action:
         try:

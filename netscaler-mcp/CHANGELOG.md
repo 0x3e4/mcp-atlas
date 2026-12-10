@@ -5,6 +5,18 @@ All notable changes to netscaler-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-10
+
+### Changed
+
+- `update_object` on a `limit_identifier` sends `mode` along when `limittype` changes, from `settings` or the
+  live object (the appliance needs both in one set), also when a rejected set is retried attribute by
+  attribute. The preview lists it as "sent with limittype"; without a mode anywhere the change is refused
+  before anything is sent. Generic per kind (`Kind.set_with`).
+- Dependencies: no change. cryptography 51.0.0 qualifies today, but 51.0.1, idna 3.21 and opentelemetry-api
+  1.46.1 qualify tomorrow (2026-12-11), so they come together; httpx2 / httpcore2 2.18.1, uvicorn 0.56.0
+  (from 2026-12-14) and Poetry 2.5.3 (from 2026-12-15) are still held back by the 7-day rule.
+
 ## [1.5.0] - 2026-12-09
 
 ### Added

@@ -46,6 +46,8 @@ class Kind:
     delete_by: tuple[str, ...] = ()  # DELETE ?args= taken from the live object (monitor type, record values)
     area: str = ""  # feature area (areas.py); NETSCALER_DISABLED_AREAS hides the kind
     by_args: bool = False  # no GET by name: look objects up with ?args=<key>:<name> (routes)
+    # attribute → attributes a set must carry along when it changes (limit identifier: limittype needs mode)
+    set_with: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @property
     def aggregate(self) -> str:
@@ -271,7 +273,8 @@ KINDS.update({k.name: k for k in (
     # rate limiting
     Kind("limit_identifier", "nslimitidentifier", "limitidentifier",
          ("limitidentifier", "threshold", "timeslice", "mode", "limittype", "selectorname", "maxbandwidth",
-          "trapsintimeslice", "hits", "drop"), area="ratelimit"),
+          "trapsintimeslice", "hits", "drop"),
+         set_with=(("limittype", ("mode",)),), area="ratelimit"),
     Kind("limit_selector", "nslimitselector", "selectorname", ("selectorname", "rule"), required=("rule",),
          area="ratelimit"),
     Kind("stream_selector", "streamselector", "name", ("name", "rule"), required=("rule",), area="ratelimit"),
@@ -718,6 +721,29 @@ def update_plan(
     table.update({a: {"before": current.get(a), "after": v, "via": "update (reload)"} for a, v in action.items()})
     table.update({a: {"before": current.get(a), "after": "(default)"} for a in unset})
     return changes, action, unset, mask(table)
+
+
+def companions(
+    k: Kind, changes: dict[str, Any], settings: dict[str, Any] | None, current: dict[str, Any], *, strict: bool = True
+) -> dict[str, tuple[Any, str]]:
+    """Attributes a set must send along with a changed one ({attr: (value, trigger)}), e.g. a limit
+    identifier's mode with its limittype. The value comes from settings, else the live object; ``strict``
+    refuses when neither has it (off in a batch preview, where the object may not exist yet)."""
+    settings = settings or {}
+    out: dict[str, tuple[Any, str]] = {}
+    for trigger, attrs in k.set_with:
+        if trigger not in changes:
+            continue
+        for attr in attrs:
+            if attr in changes or attr in out:
+                continue
+            value = settings.get(attr, current.get(attr))
+            if value in (None, ""):
+                if strict:
+                    raise ValueError(f"Changing {trigger} of a {k.name} needs {attr} as well; pass it in settings.")
+                continue
+            out[attr] = (value, trigger)
+    return out
 
 
 def _host_entry(value: str) -> dict[str, Any]:

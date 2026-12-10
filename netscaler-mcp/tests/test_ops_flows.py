@@ -280,3 +280,26 @@ def test_nitro_apply_rm_always_confirms_also_in_a_batch(ns):
     assert batch["status"] == "confirmation_required" and "tf_old" in ns.lb["transformprofile"]
     run(server.nitro_apply("rm", "transformprofile", name="tf_old", dry_run=False, confirm=first["confirm_code"]))
     assert "tf_old" not in ns.lb["transformprofile"]
+
+
+def test_limit_identifier_sends_mode_with_a_changed_limittype(ns):
+    run(server.add_object("limit_identifier", "li_login", {"threshold": 10, "timeslice": 1000,
+                                                           "mode": "REQUEST_RATE", "limittype": "BURSTY"},
+                          dry_run=False))
+    preview = run(server.update_object("limit_identifier", "li_login", {"limittype": "SMOOTH"}))
+    assert preview["changes"]["mode"] == {"before": "REQUEST_RATE", "after": "REQUEST_RATE",
+                                          "via": "sent with limittype"}
+    run(server.update_object("limit_identifier", "li_login", {"limittype": "SMOOTH"}, dry_run=False))
+    method, resource, _, _, body = ns.writes[-1]
+    assert (method, resource) == ("PUT", "nslimitidentifier")
+    assert body[resource] == {"limitidentifier": "li_login", "mode": "REQUEST_RATE", "limittype": "SMOOTH"}
+    # mode is not sent when only other attributes change
+    run(server.update_object("limit_identifier", "li_login", {"threshold": 20}, dry_run=False))
+    assert "mode" not in ns.writes[-1][4]["nslimitidentifier"]
+    # without a mode anywhere the change is refused before anything is sent
+    run(server.add_object("limit_identifier", "li_plain", {"threshold": 5}, dry_run=False))
+    with pytest.raises(ValueError, match="needs mode as well"):
+        run(server.update_object("limit_identifier", "li_plain", {"limittype": "SMOOTH"}))
+    out = run(server.update_object("limit_identifier", "li_plain", {"limittype": "SMOOTH", "mode": "REQUEST_RATE"},
+                                   dry_run=False))
+    assert "error" not in out and ns.writes[-1][4]["nslimitidentifier"]["mode"] == "REQUEST_RATE"
