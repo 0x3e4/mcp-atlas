@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import ssl
 from dataclasses import dataclass
 
 
@@ -75,10 +76,21 @@ class Settings:
         )
 
     @property
-    def httpx_verify(self):
-        """Value for httpx's ``verify`` arg: False (skip), a CA bundle path, or True."""
+    def httpx_verify(self) -> bool | ssl.SSLContext:
+        """Value for httpx's ``verify`` arg: False (skip), an SSL context for the CA bundle, or True.
+
+        With ``WAZUH_CA_BUNDLE`` the context trusts that CA but clears ``VERIFY_X509_STRICT``,
+        which Python 3.13 turns on by default: the root CA that wazuh-certs-tool generates has
+        no key usage extension, so strict mode rejects it ("CA cert does not include key usage
+        extension"). Chain, expiry, hostname and IP checks all stay on.
+        """
         if not self.verify_ssl:
             return False
         if self.ca_bundle:
-            return self.ca_bundle
+            try:
+                ctx = ssl.create_default_context(cafile=self.ca_bundle)
+            except (OSError, ssl.SSLError) as exc:
+                raise WazuhError(f"WAZUH_CA_BUNDLE {self.ca_bundle} could not be loaded: {exc}") from exc
+            ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+            return ctx
         return True

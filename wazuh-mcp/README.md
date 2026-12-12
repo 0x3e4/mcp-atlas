@@ -75,7 +75,10 @@ Copy `.env.example` to `wazuh.env` and fill in your URLs and credentials. Key va
 `WAZUH_ALLOW_WRITE` / `WAZUH_CONFIRM_WRITE`. See `.env.example` for the rest.
 
 For self-signed certs, either mount the Wazuh root CA and set `WAZUH_CA_BUNDLE`, or (lab only)
-set `WAZUH_VERIFY_SSL=false`.
+set `WAZUH_VERIFY_SSL=false`. The root CA that wazuh-certs-tool generates has no key usage extension,
+which Python 3.13+ rejects in its default strict mode. With `WAZUH_CA_BUNDLE` set, the server
+therefore turns off only that strict X.509 check (`VERIFY_X509_STRICT`). The chain, expiry, hostname
+and IP checks stay on.
 
 ### Credentials & RBAC
 

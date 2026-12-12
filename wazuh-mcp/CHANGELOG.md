@@ -5,6 +5,24 @@ All notable changes to wazuh-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.5] - 2026-12-12
+
+### Fixed
+
+- `WAZUH_CA_BUNDLE` works again on Python 3.13 and later with the root CA that wazuh-certs-tool
+  generates. The connection to the Indexer (and the Manager API) failed with
+  `CERTIFICATE_VERIFY_FAILED: CA cert does not include key usage extension`, because
+  `ssl.create_default_context()` turns on `VERIFY_X509_STRICT` by default and that CA has no key usage
+  extension. With a CA bundle the server now builds its own SSL context that trusts the bundle and
+  clears only `VERIFY_X509_STRICT`. The chain, expiry, hostname and IP checks stay on. Without a CA
+  bundle, and with `WAZUH_VERIFY_SSL=false`, nothing changes. A CA bundle that cannot be read now gives
+  a clear error that names `WAZUH_CA_BUNDLE`.
+
+### Changed
+
+- Dependencies (each release at least 7 days old): cryptography 51.0.1, httpx2 / httpcore2 2.18.0, idna 3.21, opentelemetry-api 1.46.1.
+- Held back by the 7-day rule: httpx2 / httpcore2 2.18.1, uvicorn 0.56.0 (2026-12-07, from 2026-12-14), Poetry 2.5.3 in the image (2026-12-08, from 2026-12-15) and idna 3.22 (2026-12-10, from 2026-12-17).
+
 ## [1.3.4] - 2026-12-09
 
 ### Changed
