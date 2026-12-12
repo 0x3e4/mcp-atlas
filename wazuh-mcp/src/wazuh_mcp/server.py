@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import secrets
@@ -138,6 +139,20 @@ INVENTORY_KINDS: dict[str, tuple[str, str, list[str]]] = {
     "fim-registries": ("fim-registries", "registry.hive", _AGENT + [
         "registry.path", "registry.value", "registry.data.type", "registry.mtime"]),
 }
+# Free text does not reach long / ip fields (simple_query_string is lenient and skips them), so a
+# query that is a whole number or an IP / CIDR is also matched exactly here. Only identifier-like
+# fields: counters and sizes would make "0" match everything; short fields (cpu cores) would 400.
+_EXACT_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {  # kind -> (numeric, ip)
+    "ports": (("destination.port", "source.port", "process.pid"), ("destination.ip", "source.ip")),
+    "processes": (("process.pid", "process.parent.pid"), ()),
+    "services": (("process.pid",), ()),
+    "users": (("user.uid_signed", "user.group.id", "process.pid"), ("host.ip",)),
+    "groups": (("group.id",), ()),
+    "interfaces": (("interface.mtu",), ()),
+    "networks": ((), ("network.ip", "network.broadcast", "network.netmask")),
+    "protocols": ((), ("network.gateway",)),
+}
+
 _KIND_DESC = (
     "Inventory type: " + ", ".join(INVENTORY_KINDS) + ". fim-files / fim-registries are the "
     "File Integrity Monitoring state (current files / registry values), the rest is IT Hygiene."
@@ -297,6 +312,26 @@ def _inventory(kind: str) -> tuple[str, str, list[str]]:
         raise ValueError(f"kind must be one of: {', '.join(INVENTORY_KINDS)}")
     suffix, by, fields = entry
     return f"{settings.states_prefix}{suffix}*", by, fields
+
+
+def _inventory_text(kind: str, query: str) -> dict:
+    """Free text for the inventory tools: a whole number or an IP / CIDR also matches the kind's
+    port / pid / id / IP fields exactly, which the text query alone cannot reach."""
+    query = query.strip()
+    numeric, ips = _EXACT_FIELDS.get(kind.strip().lower(), ((), ()))
+    exact: list[dict] = []
+    if query.isdigit() and len(query) <= 18:  # fits a long
+        exact = [{"term": {f: int(query)}} for f in numeric]
+    elif ips:
+        try:
+            ipaddress.ip_network(query, strict=False)
+        except ValueError:
+            pass
+        else:
+            exact = [{"term": {f: query}} for f in ips]
+    if not exact:
+        return _text(query)
+    return {"bool": {"should": [_text(query), *exact], "minimum_should_match": 1}}
 
 
 def _vuln_filters(agent: str, severity: str, cve: str, package: str) -> list[dict]:
@@ -465,8 +500,10 @@ async def search_inventory(
 
     Answers fleet-wide questions such as "which hosts have package X", "where is port 3389 open",
     "which local users are hidden / never logged in", "which agents run OS Y" or "which browser
-    extensions are installed". kind picks the inventory; query is free text over the main fields
-    (exact words); agent: id or name; where: field filters; limit: max rows (default 50, max 500);
+    extensions are installed". kind picks the inventory; query is free text over the text fields
+    (exact words); a whole number also matches ports, PIDs, UIDs/GIDs and MTU, an IP or CIDR the IP
+    fields (ports, users, networks, protocols). Other numbers (sizes, counters) and ranges only via
+    where. agent: id or name; where: field filters; limit: max rows (default 50, max 500);
     full: raw documents. For one agent's complete inventory the Manager API tool get_agent_inventory
     also works; for counts use inventory_summary.
     """
@@ -474,7 +511,7 @@ async def search_inventory(
     filters = _where(where)
     if agent:
         filters.append(_agent_filter(agent))
-    must = [_text(query)] if query else None
+    must = [_inventory_text(kind, query)] if query.strip() else None
     resp = await _indexer_search(index, filters, must, _clamp(limit), sort=[{"agent.id": "asc"}])
     return {"kind": kind, "index": index, **_hits(resp, fields, full), "fields": fields}
 
@@ -509,7 +546,7 @@ async def inventory_summary(
     filters = _where(where)
     if agent:
         filters.append(_agent_filter(agent))
-    must = [_text(query)] if query else None
+    must = [_inventory_text(kind, query)] if query.strip() else None
     resp = await _indexer_search(index, filters, must, 0, aggs=aggs)
     return {"kind": kind, "index": index, "by": field, **_buckets(resp, per_agent)}
 

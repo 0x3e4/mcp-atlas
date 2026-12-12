@@ -197,7 +197,7 @@ def test_free_text_is_lenient_on_numeric_and_ip_fields(monkeypatch):
     against a long / ip field must not fail the search (400 "For input string" in 4.14.11)."""
     seen = _use_indexer(monkeypatch, AGG)
     asyncio.run(server.search_inventory("packages", query="openssl"))
-    asyncio.run(server.inventory_summary("ports", query="3389"))
+    asyncio.run(server.inventory_summary("ports", query="listening"))
     asyncio.run(server.search_alerts(query="sshd"))
     asyncio.run(server.search_archives(query="sshd"))
     assert len(seen) == 4
@@ -216,3 +216,32 @@ def test_system_kind_uses_host_os_name(monkeypatch):
     asyncio.run(server.vulnerability_summary(by="os"))
     assert seen[-1][1]["aggs"]["summary"]["terms"]["field"] == "host.os.full"
     assert 'by="host.os.full"' not in server.inventory_summary.__doc__
+
+
+def test_numbers_and_ips_in_free_text_match_exactly(monkeypatch):
+    """simple_query_string (lenient) skips long / ip fields, so query="3389" found no ports on 4.14.11
+    although where={"destination.port": 3389} did. Whole numbers and IPs now also match exactly."""
+    seen = _use_indexer(monkeypatch, AGG)
+    asyncio.run(server.search_inventory("ports", query=" 3389 "))
+    asyncio.run(server.inventory_summary("Ports", query="10.0.0.0/8", by="destination.port"))
+    asyncio.run(server.search_inventory("users", query="1000"))
+
+    def must(i):
+        return seen[i][1]["query"]["bool"]["must"][0]
+
+    text = {"simple_query_string": {"query": "3389", "default_operator": "and", "lenient": True}}
+    assert must(0) == {"bool": {"should": [
+        text,
+        {"term": {"destination.port": 3389}}, {"term": {"source.port": 3389}}, {"term": {"process.pid": 3389}},
+    ], "minimum_should_match": 1}}
+    assert must(1)["bool"]["should"][1:] == [
+        {"term": {"destination.ip": "10.0.0.0/8"}}, {"term": {"source.ip": "10.0.0.0/8"}}]
+    assert {"term": {"user.uid_signed": 1000}} in must(2)["bool"]["should"]
+
+    # No exact clauses: words, mixed text, kinds without such fields, numbers too big for a long,
+    # IPs on a kind without IP fields.
+    for kind, query in [("ports", "sshd"), ("ports", "sshd 22"), ("packages", "3389"),
+                        ("ports", "1" * 19), ("processes", "10.0.0.5")]:
+        seen.clear()
+        asyncio.run(server.search_inventory(kind, query=query))
+        assert "simple_query_string" in must(0), (kind, query)

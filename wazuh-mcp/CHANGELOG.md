@@ -5,6 +5,17 @@ All notable changes to wazuh-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-12
+
+### Fixed
+
+- The free-text `query` of `search_inventory` and `inventory_summary` found no numbers in numeric fields:
+  `query="3389"` with `kind="ports"` returned nothing, although `where={"destination.port": 3389}` found
+  the ports. The lenient text query skips long and IP fields. A query that is a whole number now also
+  matches the kind's ports, PIDs, UIDs / GIDs and MTU exactly. An IP address or CIDR now also matches
+  its IP fields (ports, users, networks, protocols). Sizes, counters and ranges stay with `where`, and
+  the tool description says so.
+
 ## [1.4.1] - 2026-12-12
 
 ### Fixed

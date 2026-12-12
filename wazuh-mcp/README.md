@@ -40,7 +40,8 @@ The tools below are read-only and always available.
   services, users, groups, system (OS), hardware, hotfixes, interfaces, networks, protocols,
   browser-extensions, plus the FIM state (`fim-files`, `fim-registries`). Filters: free text, agent and
   `where` field filters (exact value, `*` wildcard, list = any of, `>`/`<` ranges such as
-  `"<now-90d"`).
+  `"<now-90d"`). In the free text a whole number also matches ports, PIDs, UIDs / GIDs and MTU, and an
+  IP or CIDR matches the IP fields; other numbers (sizes, counters) only via `where`.
 - `inventory_summary` — the same data counted by a field, with distinct agents per group: OS versions
   in the fleet, which openssl versions run where, which ports are open on how many hosts.
 
