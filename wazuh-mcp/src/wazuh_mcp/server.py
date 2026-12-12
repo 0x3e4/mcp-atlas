@@ -117,8 +117,9 @@ INVENTORY_KINDS: dict[str, tuple[str, str, list[str]]] = {
         "login.status"]),
     "groups": ("inventory-groups", "group.name", _AGENT + [
         "group.name", "group.id", "group.users", "group.is_hidden"]),
-    "system": ("inventory-system", "host.os.full", _AGENT + [
-        "host.hostname", "host.os.full", "host.os.version", "host.os.platform", "host.os.kernel.release",
+    # 4.14 does not fill host.os.full here (the vulnerabilities index does): host.os.name is the main field.
+    "system": ("inventory-system", "host.os.name", _AGENT + [
+        "host.hostname", "host.os.name", "host.os.version", "host.os.platform", "host.os.kernel.release",
         "host.architecture"]),
     "hardware": ("inventory-hardware", "host.cpu.name", _AGENT + [
         "host.cpu.name", "host.cpu.cores", "host.memory.total", "host.memory.usage", "host.serial_number"]),
@@ -180,8 +181,10 @@ def _range(start: str, end: str) -> dict:
 
 
 def _text(query: str) -> dict:
-    # simple_query_string tolerates arbitrary user input without throwing on bad syntax.
-    return {"simple_query_string": {"query": query, "default_operator": "and"}}
+    # simple_query_string tolerates arbitrary user input without throwing on bad syntax. lenient: the
+    # wazuh-states-* indices set no index.query.default_field, so the query runs on every field; without
+    # it a word against a long / ip field fails the whole search with a 400 ("For input string").
+    return {"simple_query_string": {"query": query, "default_operator": "and", "lenient": True}}
 
 
 def _agent_filter(agent: str) -> dict:
@@ -480,7 +483,7 @@ async def search_inventory(
 async def inventory_summary(
     kind: Annotated[str, Field(description=_KIND_DESC)],
     by: Annotated[str, Field(description=(
-        "Field to group by, e.g. package.name, package.version, destination.port, host.os.full, "
+        "Field to group by, e.g. package.name, package.version, destination.port, host.os.name, "
         "user.name, service.state. Default: the kind's main field."))] = "",
     query: str = "",
     agent: str = "",
@@ -490,7 +493,8 @@ async def inventory_summary(
     """Count IT Hygiene inventory entries across all agents, grouped by a field.
 
     Each group has `count` (matching entries) and `agents` (distinct agents), plus overall `total` and
-    `agents`. Examples: kind="system", by="host.os.full" (OS versions in the fleet); kind="packages",
+    `agents`. Examples: kind="system" (operating systems in the fleet, by host.os.name), and with
+    where={"host.os.name": "Ubuntu"}, by="host.os.version" their versions; kind="packages",
     where={"package.name": "openssl"}, by="package.version" (which versions where); kind="ports",
     where={"interface.state": "listening"}, by="destination.port" (open ports). query / agent / where
     filter as in search_inventory.

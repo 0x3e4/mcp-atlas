@@ -190,3 +190,29 @@ def test_inventory_text_from_endpoints_is_marked_untrusted(monkeypatch):
     result = asyncio.run(server.mcp.call_tool("search_inventory", {"kind": "processes"}))
     text = json.dumps(result, default=str)
     assert "<untrusted>python3 -c" in text
+
+
+def test_free_text_is_lenient_on_numeric_and_ip_fields(monkeypatch):
+    """The state indices have no index.query.default_field: the text query hits every field, so a word
+    against a long / ip field must not fail the search (400 "For input string" in 4.14.11)."""
+    seen = _use_indexer(monkeypatch, AGG)
+    asyncio.run(server.search_inventory("packages", query="openssl"))
+    asyncio.run(server.inventory_summary("ports", query="3389"))
+    asyncio.run(server.search_alerts(query="sshd"))
+    asyncio.run(server.search_archives(query="sshd"))
+    assert len(seen) == 4
+    for _, body in seen:
+        text = body["query"]["bool"]["must"][0]["simple_query_string"]
+        assert text["lenient"] is True and text["default_operator"] == "and"
+
+
+def test_system_kind_uses_host_os_name(monkeypatch):
+    """4.14 leaves host.os.full empty in wazuh-states-inventory-system*; the vulnerability index has it."""
+    seen = _use_indexer(monkeypatch, AGG)
+    asyncio.run(server.inventory_summary("system"))
+    assert seen[0][1]["aggs"]["summary"]["terms"]["field"] == "host.os.name"
+    out = asyncio.run(server.search_inventory("system"))
+    assert "host.os.name" in out["fields"] and "host.os.full" not in out["fields"]
+    asyncio.run(server.vulnerability_summary(by="os"))
+    assert seen[-1][1]["aggs"]["summary"]["terms"]["field"] == "host.os.full"
+    assert 'by="host.os.full"' not in server.inventory_summary.__doc__

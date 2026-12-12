@@ -290,8 +290,8 @@ Credentials can come from files (Docker / Kubernetes secrets) instead of the env
   `full=true` for raw documents, and explicit `start`/`end` (ISO8601 or `now-1h`) to widen the window.
 - A single `_search` returns at most 10,000 hits (`max_result_window`).
 - The inventory tools read the `wazuh-states-inventory-*` / `wazuh-states-fim-*` indices that Wazuh
-  4.14 fills (IT Hygiene). The field names follow the 4.14 index templates; the tools have not been
-  run against a live 4.14 cluster yet. Older versions without these indices return no results;
+  4.14 fills (IT Hygiene). The field names follow the 4.14 index templates. In 4.14 the system
+  inventory leaves `host.os.full` empty, so `system` groups by `host.os.name` (and `host.os.version`). Older versions without these indices return no results;
   `get_agent_inventory` (Manager API, one agent) still works there. Set `WAZUH_STATES_PREFIX` if your
   state indices use another prefix.
 - Archives grow fast — make sure an ISM retention/rollover policy caps `wazuh-archives-*`.

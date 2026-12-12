@@ -5,6 +5,21 @@ All notable changes to wazuh-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-12
+
+### Fixed
+
+- `search_inventory` and `inventory_summary` with a `query` failed with a 400 on Wazuh 4.14.11
+  (`failed to create query: For input string: "openssl"` or `'3389' is not an IP string literal`). The
+  `wazuh-states-*` indices set no `index.query.default_field`, so the free-text query runs on every
+  field, numeric and IP fields included. The text query is now `lenient`, so fields that cannot take the
+  value are skipped. This also covers `search_alerts` and `search_archives`, which build the same query.
+  `vulnerability_summary` has no free-text query and was not affected.
+- `inventory_summary` with `kind="system"` returned empty groups by default. Wazuh 4.14 does not fill
+  `host.os.full` in `wazuh-states-inventory-system*` (only the vulnerability index has it). The main
+  field for `system` is now `host.os.name`, and `search_inventory` returns `host.os.name` instead of
+  the empty `host.os.full`. `vulnerability_summary(by="os")` keeps `host.os.full`.
+
 ## [1.4.0] - 2026-12-12
 
 ### Added
