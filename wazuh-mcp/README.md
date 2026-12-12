@@ -14,8 +14,8 @@ Wazuh data lives in two places, and this server talks to both:
 
 | Data | Source | Port |
 |------|--------|------|
-| Alerts, **archives** (all events), vulnerabilities | Wazuh **Indexer** (OpenSearch) | 9200 |
-| Agents, inventory, rules/decoders, SCA, status | Wazuh **Manager** REST API | 55000 |
+| Alerts, **archives** (all events), vulnerabilities, fleet-wide **IT Hygiene** inventory and FIM state | Wazuh **Indexer** (OpenSearch) | 9200 |
+| Agents, per-agent inventory, rules/decoders, SCA, status | Wazuh **Manager** REST API | 55000 |
 
 > The Manager API does **not** serve alert/archive events — those only exist in the Indexer.
 > Archives must be enabled (`logall_json` + the Filebeat `archives` module). This is assumed
@@ -29,8 +29,23 @@ The tools below are read-only and always available.
 - `search_alerts` — rule-triggered alerts, with agent/level/group/time/text filters
 - `search_archives` — **all** events (the firehose), with agent/decoder/location/time/text filters
 - `alerts_summary` — top rules / agents / level counts over a window
-- `get_vulnerabilities` — CVEs from `wazuh-states-vulnerabilities-*`
+- `get_vulnerabilities` — CVEs from `wazuh-states-vulnerabilities-*`, worst CVSS score first; filter by
+  agent, severities, CVEs, package
+- `vulnerability_summary` — vulnerability counts per severity / agent / CVE / package / OS, each with
+  the number of affected agents and the highest CVSS score
 - `indexer_search` — raw OpenSearch Query DSL against any `wazuh-*` index (escape hatch)
+
+**IT Hygiene inventory (Indexer, Wazuh 4.14 state indices):**
+- `search_inventory` — search the inventory of **all** agents at once: packages, processes, ports,
+  services, users, groups, system (OS), hardware, hotfixes, interfaces, networks, protocols,
+  browser-extensions, plus the FIM state (`fim-files`, `fim-registries`). Filters: free text, agent and
+  `where` field filters (exact value, `*` wildcard, list = any of, `>`/`<` ranges such as
+  `"<now-90d"`).
+- `inventory_summary` — the same data counted by a field, with distinct agents per group: OS versions
+  in the fleet, which openssl versions run where, which ports are open on how many hosts.
+
+Example questions: *"Which hosts still have openssl 1.1?"*, *"Where is RDP (3389) listening?"*,
+*"Which local users have not logged in for 90 days?"*, *"Which critical CVEs affect the most hosts?"*
 
 **Management (Manager API):**
 - `list_agents` — agents + status/version/last-keepalive
@@ -274,4 +289,9 @@ Credentials can come from files (Docker / Kubernetes secrets) instead of the env
 - Searches default to the **last 24h** and trim results to the most useful fields; pass
   `full=true` for raw documents, and explicit `start`/`end` (ISO8601 or `now-1h`) to widen the window.
 - A single `_search` returns at most 10,000 hits (`max_result_window`).
+- The inventory tools read the `wazuh-states-inventory-*` / `wazuh-states-fim-*` indices that Wazuh
+  4.14 fills (IT Hygiene). The field names follow the 4.14 index templates; the tools have not been
+  run against a live 4.14 cluster yet. Older versions without these indices return no results;
+  `get_agent_inventory` (Manager API, one agent) still works there. Set `WAZUH_STATES_PREFIX` if your
+  state indices use another prefix.
 - Archives grow fast — make sure an ISM retention/rollover policy caps `wazuh-archives-*`.

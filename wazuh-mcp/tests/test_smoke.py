@@ -15,7 +15,8 @@ from wazuh_mcp.config import Settings, WazuhError
 from wazuh_mcp.manager import ManagerClient
 
 READ_TOOLS = {
-    "search_alerts", "search_archives", "alerts_summary", "get_vulnerabilities", "indexer_search",
+    "search_alerts", "search_archives", "alerts_summary", "get_vulnerabilities", "vulnerability_summary",
+    "search_inventory", "inventory_summary", "indexer_search",
     "list_agents", "get_agent_inventory", "get_sca", "search_rules", "manager_status", "manager_api_get",
 }
 WRITE_TOOLS = {"restart_agents", "add_agent_to_group", "remove_agent_from_group", "run_active_response"}

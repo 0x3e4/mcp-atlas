@@ -51,6 +51,8 @@ class Settings:
     # unless WAZUH_CONFIRM_WRITE=false.
     allow_write: bool = False
     confirm_write: bool = True
+    # Prefix of the 4.8+ state indices (IT Hygiene inventory, FIM): <prefix>inventory-packages*, ...
+    states_prefix: str = "wazuh-states-"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -73,6 +75,7 @@ class Settings:
             request_timeout=float(os.getenv("WAZUH_TIMEOUT", "30")),
             allow_write=_bool(os.getenv("WAZUH_ALLOW_WRITE"), False),
             confirm_write=_bool(os.getenv("WAZUH_CONFIRM_WRITE"), True),
+            states_prefix=os.getenv("WAZUH_STATES_PREFIX", "wazuh-states-").strip() or "wazuh-states-",
         )
 
     @property

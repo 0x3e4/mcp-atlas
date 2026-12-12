@@ -5,6 +5,33 @@ All notable changes to wazuh-mcp will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-12
+
+### Added
+
+- `search_inventory` searches the IT Hygiene inventory of all agents at once, from the Wazuh 4.14 state
+  indices in the Indexer: packages, processes, ports, services, users, groups, system, hardware,
+  hotfixes, interfaces, networks, protocols and browser extensions, plus the FIM state (`fim-files`,
+  `fim-registries`). It filters by free text, agent and `where` field filters (exact value, `*`
+  wildcard, a list for any of several values, `>` / `<` ranges such as `"<now-90d"`).
+- `inventory_summary` counts the same data by any field, with the number of distinct agents per group
+  (for example OS versions in the fleet, or which openssl versions run on how many hosts).
+- `vulnerability_summary` counts vulnerabilities per severity, agent, CVE, package or OS. Each group
+  shows the number of affected agents and the highest CVSS base score.
+- `get_vulnerabilities` takes a `package` filter, several severities or CVEs (comma-separated), and
+  accepts severities in any case. It now returns the worst CVSS score first.
+- `WAZUH_STATES_PREFIX` (default `wazuh-states-`) for state indices with another prefix.
+
+### Fixed
+
+- `get_vulnerabilities` returned no publication date: it read `vulnerability.published`, but the field
+  is `vulnerability.published_at`. It now also returns `vulnerability.detected_at`.
+
+### Security
+
+- Inventory text that comes from the endpoints (process command lines and arguments, package and
+  service descriptions, user full names) is marked `<untrusted>`.
+
 ## [1.3.5] - 2026-12-12
 
 ### Fixed

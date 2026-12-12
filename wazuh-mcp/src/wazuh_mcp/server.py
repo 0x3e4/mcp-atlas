@@ -1,7 +1,8 @@
 """MCP server exposing Wazuh tools over stdio (or streamable-http).
 
-Events (alerts/archives/vulnerabilities) are queried from the Wazuh Indexer; agents,
-inventory, rules, SCA and status come from the Manager REST API. Two raw escape-hatch
+Events (alerts/archives), vulnerabilities and the fleet-wide IT Hygiene inventory / FIM state
+are queried from the Wazuh Indexer; agents, per-agent inventory, rules, SCA and status come from
+the Manager REST API. Two raw escape-hatch
 tools (``indexer_search``, ``manager_api_get``) make anything else reachable (read-only).
 
 Write tools (restart agents, assign/unassign agent groups, run an active-response command)
@@ -90,8 +91,70 @@ ARCHIVE_FIELDS = [
 ]
 VULN_FIELDS = [
     "agent.id", "agent.name", "vulnerability.id", "vulnerability.severity",
-    "vulnerability.score.base", "package.name", "package.version", "vulnerability.published",
+    "vulnerability.score.base", "package.name", "package.version", "vulnerability.published_at",
+    "vulnerability.detected_at",
 ]
+
+_AGENT = ["agent.id", "agent.name"]
+# IT Hygiene / FIM state indices (Wazuh 4.14 inventory_harvester templates): kind -> index name after
+# WAZUH_STATES_PREFIX, the default `by` field for inventory_summary, and the compact result fields.
+INVENTORY_KINDS: dict[str, tuple[str, str, list[str]]] = {
+    "packages": ("inventory-packages", "package.name", _AGENT + [
+        "package.name", "package.version", "package.architecture", "package.vendor", "package.type",
+        "package.installed"]),
+    "processes": ("inventory-processes", "process.name", _AGENT + [
+        "process.name", "process.pid", "process.parent.pid", "process.command_line", "process.state",
+        "process.start"]),
+    "ports": ("inventory-ports", "destination.port", _AGENT + [
+        "network.transport", "source.ip", "source.port", "destination.ip", "destination.port",
+        "interface.state", "process.name", "process.pid"]),
+    "services": ("inventory-services", "service.name", _AGENT + [
+        "service.name", "service.state", "service.start_type", "service.enabled", "service.type",
+        "process.executable", "process.user.name"]),
+    "users": ("inventory-users", "user.name", _AGENT + [
+        "user.name", "user.id", "user.full_name", "user.type", "user.groups", "user.shell", "user.home",
+        "user.is_hidden", "user.last_login", "user.password.status", "user.password.last_change",
+        "login.status"]),
+    "groups": ("inventory-groups", "group.name", _AGENT + [
+        "group.name", "group.id", "group.users", "group.is_hidden"]),
+    "system": ("inventory-system", "host.os.full", _AGENT + [
+        "host.hostname", "host.os.full", "host.os.version", "host.os.platform", "host.os.kernel.release",
+        "host.architecture"]),
+    "hardware": ("inventory-hardware", "host.cpu.name", _AGENT + [
+        "host.cpu.name", "host.cpu.cores", "host.memory.total", "host.memory.usage", "host.serial_number"]),
+    "hotfixes": ("inventory-hotfixes", "package.hotfix.name", _AGENT + ["package.hotfix.name"]),
+    "interfaces": ("inventory-interfaces", "interface.type", _AGENT + [
+        "interface.name", "interface.type", "interface.state", "host.mac", "interface.mtu"]),
+    "networks": ("inventory-networks", "network.type", _AGENT + [
+        "interface.name", "network.ip", "network.netmask", "network.type", "network.dhcp"]),
+    "protocols": ("inventory-protocols", "network.type", _AGENT + [
+        "interface.name", "network.type", "network.gateway", "network.dhcp"]),
+    "browser-extensions": ("inventory-browser-extensions", "package.name", _AGENT + [
+        "browser.name", "package.name", "package.version", "package.id", "package.enabled",
+        "package.from_webstore", "package.permissions", "user.id"]),
+    "fim-files": ("fim-files", "file.owner", _AGENT + [
+        "file.path", "file.size", "file.owner", "file.mtime", "file.hash.sha256"]),
+    "fim-registries": ("fim-registries", "registry.hive", _AGENT + [
+        "registry.path", "registry.value", "registry.data.type", "registry.mtime"]),
+}
+_KIND_DESC = (
+    "Inventory type: " + ", ".join(INVENTORY_KINDS) + ". fim-files / fim-registries are the "
+    "File Integrity Monitoring state (current files / registry values), the rest is IT Hygiene."
+)
+_WHERE_DESC = (
+    'Field filters on the documents, e.g. {"package.name": "openssl*", "destination.port": 3389, '
+    '"user.last_login": "<now-90d"}. A plain value is an exact match (case-sensitive); * and ? make it '
+    "a case-insensitive wildcard; a list matches any of its values; a string starting with >, >=, < or "
+    "<= is a range (numbers, dates incl. now-30d, IPs). Field names: see `fields` in a search result."
+)
+_FIELD_RE = re.compile(r"^[A-Za-z0-9_@][A-Za-z0-9_.@-]{0,199}$")
+_RANGE_RE = re.compile(r"^(>=|<=|>|<)\s*(.+)$")
+_RANGE_OPS = {">": "gt", ">=": "gte", "<": "lt", "<=": "lte"}
+_VULN_BY = {
+    "severity": "vulnerability.severity", "agent": "agent.name", "cve": "vulnerability.id",
+    "package": "package.name", "os": "host.os.full",
+}
+_SEVERITIES = {"critical": "Critical", "high": "High", "medium": "Medium", "low": "Low"}
 
 
 def _clamp(value: int, default: int = 50, cap: int = MAX_LIMIT) -> int:
@@ -175,16 +238,99 @@ def _affected(data: dict) -> dict:
 
 
 async def _indexer_search(index: str, filters: list[dict], must: list[dict] | None,
-                          size: int, aggs: dict | None = None, sort: bool = True) -> dict:
+                          size: int, aggs: dict | None = None, sort: bool | list = True) -> dict:
+    """``sort``: True = newest first on the time field, False = none, a list = that sort clause."""
     bool_query: dict[str, Any] = {"filter": filters}
     if must:
         bool_query["must"] = must
     body: dict[str, Any] = {"query": {"bool": bool_query}, "size": 0 if aggs else size}
     if aggs:
         body["aggs"] = aggs
+        body["track_total_hits"] = True
+    elif isinstance(sort, list):
+        body["sort"] = sort
     elif sort:
         body["sort"] = [{settings.time_field: {"order": "desc"}}]
     return await indexer().search(index, body)
+
+
+def _field(name: str, what: str = "field") -> str:
+    name = (name or "").strip()
+    if not _FIELD_RE.match(name):
+        raise ValueError(f"Invalid {what} {name!r}: use a dotted field name like 'package.name'.")
+    return name
+
+
+def _value_clause(field: str, value: Any) -> dict:
+    """One ``where`` value -> a filter clause (exact, wildcard, range or any-of)."""
+    if isinstance(value, list):
+        if not value:
+            raise ValueError(f"where[{field!r}]: the list is empty.")
+        return {"bool": {"should": [_value_clause(field, v) for v in value], "minimum_should_match": 1}}
+    if isinstance(value, dict) or value is None:
+        raise ValueError(f"where[{field!r}]: use a string, number, boolean or a list of them.")
+    if isinstance(value, str):
+        text = value.strip()
+        if m := _RANGE_RE.match(text):
+            return {"range": {field: {_RANGE_OPS[m.group(1)]: m.group(2).strip()}}}
+        if "*" in text or "?" in text:
+            return {"wildcard": {field: {"value": text, "case_insensitive": True}}}
+        return {"term": {field: text}}
+    return {"term": {field: value}}
+
+
+def _where(where: dict | None) -> list[dict]:
+    if where is None:
+        return []
+    if not isinstance(where, dict):
+        raise ValueError('where must be a JSON object like {"package.name": "openssl*"}.')
+    return [_value_clause(_field(str(k)), v) for k, v in where.items()]
+
+
+def _inventory(kind: str) -> tuple[str, str, list[str]]:
+    """kind -> (index pattern, default summary field, compact fields)."""
+    entry = INVENTORY_KINDS.get((kind or "").strip().lower())
+    if entry is None:
+        raise ValueError(f"kind must be one of: {', '.join(INVENTORY_KINDS)}")
+    suffix, by, fields = entry
+    return f"{settings.states_prefix}{suffix}*", by, fields
+
+
+def _vuln_filters(agent: str, severity: str, cve: str, package: str) -> list[dict]:
+    filters: list[dict] = []
+    if agent:
+        filters.append(_agent_filter(agent))
+    if severity:
+        levels = [_SEVERITIES.get(s.lower(), s) for s in _csv(severity)]
+        filters.append({"terms": {"vulnerability.severity": levels}})
+    if cve:
+        filters.append({"terms": {"vulnerability.id": [c.upper() for c in _csv(cve)]}})
+    if package:
+        filters.append(_value_clause("package.name", package))
+    return filters
+
+
+def _buckets(resp: dict, per_agent: bool) -> dict:
+    """Shape a terms aggregation (+ distinct agents per bucket) into a compact summary."""
+    aggs = resp.get("aggregations", {})
+    total = resp.get("hits", {}).get("total", {})
+    if isinstance(total, dict):
+        total = total.get("value")
+    summary = aggs.get("summary", {})
+    buckets = []
+    for b in summary.get("buckets", []):
+        row: dict[str, Any] = {"key": b.get("key_as_string", b.get("key")), "count": b.get("doc_count")}
+        if per_agent and "agents" in b:
+            row["agents"] = b["agents"].get("value")
+        if b.get("max_score", {}).get("value") is not None:
+            row["max_score"] = b["max_score"]["value"]
+        buckets.append(row)
+    return {
+        "total": total,
+        "agents": aggs.get("agents", {}).get("value"),
+        "buckets": buckets,
+        "other": summary.get("sum_other_doc_count", 0),
+    }
 
 
 # ----------------------------------------------------------------- event tools (Indexer)
@@ -260,25 +406,108 @@ async def alerts_summary(by: str = "rule", start: str = "", end: str = "", top: 
 
 
 @mcp.tool()
-async def get_vulnerabilities(agent: str = "", severity: str = "", cve: str = "",
+async def get_vulnerabilities(agent: str = "", severity: str = "", cve: str = "", package: str = "",
                               limit: int = 50, full: bool = False) -> dict:
-    """List detected vulnerabilities from wazuh-states-vulnerabilities-* (Wazuh 4.8+).
+    """List detected vulnerabilities from wazuh-states-vulnerabilities-* (Wazuh 4.8+), worst first.
 
-    agent: id or name. severity: "Critical", "High", "Medium", or "Low" (case-sensitive).
-    cve: a CVE id (e.g. "CVE-2021-44228"). limit: max (default 50). full: raw docs when true.
+    agent: id or name. severity: "Critical", "High", "Medium", "Low", or several comma-separated.
+    cve: one or more CVE ids, comma-separated (e.g. "CVE-2021-44228"). package: package name, * as
+    wildcard (e.g. "openssl*"). limit: max (default 50). full: raw docs when true.
+    For counts per severity / agent / CVE / package use vulnerability_summary.
     """
-    filters: list[dict] = []
+    filters = _vuln_filters(agent, severity, cve, package)
+    sort = [{"vulnerability.score.base": {"order": "desc", "missing": "_last"}}, {"agent.id": "asc"}]
+    resp = await _indexer_search(settings.vulns_index, filters, None, _clamp(limit), sort=sort)
+    return _hits(resp, VULN_FIELDS, full)
+
+
+@mcp.tool()
+async def vulnerability_summary(
+    by: Annotated[str, Field(description=(
+        'Group by "severity", "agent", "cve", "package", "os", or any field of the vulnerability index '
+        '(e.g. "vulnerability.scanner.source").'))] = "severity",
+    agent: str = "", severity: str = "", cve: str = "", package: str = "",
+    top: Annotated[int, Field(description="Number of groups (default 20, max 500).")] = 20,
+) -> dict:
+    """Count vulnerabilities across all agents: per severity, agent, CVE, package or OS.
+
+    Each group has `count` (vulnerability findings), `agents` (distinct affected agents) and `max_score`
+    (highest CVSS base score). The filters agent / severity / cve / package work as in
+    get_vulnerabilities, e.g. by="cve", severity="Critical" for the critical CVEs on the most hosts.
+    """
+    field = _VULN_BY.get(by.strip().lower()) or _field(by, "by")
+    per_agent = field not in ("agent.id", "agent.name")
+    inner: dict[str, Any] = {"max_score": {"max": {"field": "vulnerability.score.base"}}}
+    if per_agent:
+        inner["agents"] = {"cardinality": {"field": "agent.id"}}
+    aggs = {
+        "summary": {"terms": {"field": field, "size": _clamp(top, 20)}, "aggs": inner},
+        "agents": {"cardinality": {"field": "agent.id"}},
+    }
+    resp = await _indexer_search(settings.vulns_index, _vuln_filters(agent, severity, cve, package),
+                                 None, 0, aggs=aggs)
+    return {"by": by, "field": field, **_buckets(resp, per_agent)}
+
+
+@mcp.tool()
+async def search_inventory(
+    kind: Annotated[str, Field(description=_KIND_DESC)],
+    query: str = "",
+    agent: str = "",
+    where: Annotated[dict[str, Any] | None, Field(description=_WHERE_DESC)] = None,
+    limit: int = 50,
+    full: bool = False,
+) -> dict:
+    """Search the IT Hygiene inventory of ALL agents at once (Wazuh 4.14 state indices in the Indexer).
+
+    Answers fleet-wide questions such as "which hosts have package X", "where is port 3389 open",
+    "which local users are hidden / never logged in", "which agents run OS Y" or "which browser
+    extensions are installed". kind picks the inventory; query is free text over the main fields
+    (exact words); agent: id or name; where: field filters; limit: max rows (default 50, max 500);
+    full: raw documents. For one agent's complete inventory the Manager API tool get_agent_inventory
+    also works; for counts use inventory_summary.
+    """
+    index, _by, fields = _inventory(kind)
+    filters = _where(where)
     if agent:
         filters.append(_agent_filter(agent))
-    if severity:
-        filters.append({"term": {"vulnerability.severity": severity}})
-    if cve:
-        filters.append({"term": {"vulnerability.id": cve}})
-    if not filters:
-        filters.append({"match_all": {}})
-    body = {"query": {"bool": {"filter": filters}}, "size": _clamp(limit)}
-    resp = await indexer().search(settings.vulns_index, body)
-    return _hits(resp, VULN_FIELDS, full)
+    must = [_text(query)] if query else None
+    resp = await _indexer_search(index, filters, must, _clamp(limit), sort=[{"agent.id": "asc"}])
+    return {"kind": kind, "index": index, **_hits(resp, fields, full), "fields": fields}
+
+
+@mcp.tool()
+async def inventory_summary(
+    kind: Annotated[str, Field(description=_KIND_DESC)],
+    by: Annotated[str, Field(description=(
+        "Field to group by, e.g. package.name, package.version, destination.port, host.os.full, "
+        "user.name, service.state. Default: the kind's main field."))] = "",
+    query: str = "",
+    agent: str = "",
+    where: Annotated[dict[str, Any] | None, Field(description=_WHERE_DESC)] = None,
+    top: Annotated[int, Field(description="Number of groups (default 20, max 500).")] = 20,
+) -> dict:
+    """Count IT Hygiene inventory entries across all agents, grouped by a field.
+
+    Each group has `count` (matching entries) and `agents` (distinct agents), plus overall `total` and
+    `agents`. Examples: kind="system", by="host.os.full" (OS versions in the fleet); kind="packages",
+    where={"package.name": "openssl"}, by="package.version" (which versions where); kind="ports",
+    where={"interface.state": "listening"}, by="destination.port" (open ports). query / agent / where
+    filter as in search_inventory.
+    """
+    index, default_by, _fields = _inventory(kind)
+    field = _field(by, "by") if by.strip() else default_by
+    per_agent = field not in ("agent.id", "agent.name")
+    summary: dict[str, Any] = {"terms": {"field": field, "size": _clamp(top, 20)}}
+    if per_agent:
+        summary["aggs"] = {"agents": {"cardinality": {"field": "agent.id"}}}
+    aggs = {"summary": summary, "agents": {"cardinality": {"field": "agent.id"}}}
+    filters = _where(where)
+    if agent:
+        filters.append(_agent_filter(agent))
+    must = [_text(query)] if query else None
+    resp = await _indexer_search(index, filters, must, 0, aggs=aggs)
+    return {"kind": kind, "index": index, "by": field, **_buckets(resp, per_agent)}
 
 
 @mcp.tool()
@@ -596,7 +825,12 @@ async def run_active_response(
 
 GUARD = harden(
     mcp, server='wazuh-mcp', version=__version__, errors=(WazuhError,),
-    untrusted_keys={'full_log', 'message', 'log', 'previous_output'},
+    # Endpoint-supplied text: log lines, and inventory strings any local user or package can set.
+    untrusted_keys={
+        'full_log', 'message', 'log', 'previous_output',
+        'process.command_line', 'command_line', 'process.args', 'args', 'description',
+        'package.description', 'service.description', 'user.full_name', 'full_name',
+    },
 )
 
 

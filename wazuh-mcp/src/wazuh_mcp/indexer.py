@@ -1,7 +1,8 @@
 """Client for the Wazuh Indexer (OpenSearch, port 9200).
 
 This is where the actual events live: alerts (``wazuh-alerts-*``), the full event archive
-(``wazuh-archives-*``), and vulnerability state (``wazuh-states-vulnerabilities-*``).
+(``wazuh-archives-*``), vulnerability state (``wazuh-states-vulnerabilities-*``) and the IT Hygiene
+inventory / FIM state (``wazuh-states-inventory-*``, ``wazuh-states-fim-*``).
 Auth is HTTP Basic over HTTPS on every request.
 """
 
